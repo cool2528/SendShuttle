@@ -107,6 +107,7 @@ class Link {
   assist = false;
   assisting = false;
   meshStage?: string;
+  meshFailure?: string;
   pairAt?: number;
   authenticating = false;
   confirmed = false;
@@ -118,7 +119,7 @@ class Link {
   // A short correlation suffix is enough for matching the two local exports.
   // Do not log a complete routing identifier, key, safety code or SDP.
   get trace() {
-    return { peer: this.peer, engine: this.engine, attempt: this.session.slice(-8),
+    return { peer: this.peer, engine: this.engine, attempt: (this.turn?.session ?? this.generation ?? this.session).slice(-8),
       elapsedMs: Math.round(performance.now() - this.since) };
   }
 
@@ -355,7 +356,9 @@ export class NativeTransport {
     switch (event.kind) {
       case 'mesh-diagnostic':
         diagnostic('native.mesh', { ...event.fields, ...link.trace, lastStage: link.meshStage });
-        if (event.fields.stage !== 'failed' && event.fields.stage !== 'ipc-stop') link.meshStage = event.fields.stage;
+        if (event.fields.stage === 'failed' || event.fields.stage === 'ipc-stop') {
+          if (typeof event.fields.failure === 'string') link.meshFailure = event.fields.failure;
+        } else link.meshStage = event.fields.stage;
         break;
       case 'assisting':
         link.assisting = true;
@@ -386,7 +389,7 @@ export class NativeTransport {
         diagnostic('transfer.manifest', { peer, transfer: event.id, reused: event.reused });
         break;
       case 'quic-stats':
-        if (!link.open && event.ice) diagnostic('native.quic-ice', { ...event.ice, ...link.trace });
+        if (!link.open && event.ice?.state) diagnostic('native.quic-ice', { ...event.ice, ...link.trace });
         if (link.open) this.hooks.onLinkDetail?.(peer, {
           engine: 'native-quic', protocol: 'QUIC / UDP', pairType: 'direct',
           rttMs: event.rttMs > 0 ? Math.round(event.rttMs * 10) / 10 : undefined,
@@ -399,7 +402,7 @@ export class NativeTransport {
         if (!previous || previous.pairs !== event.pairs || previous.failedPairs !== event.failedPairs
             || previous.mapping4 !== event.mapping4 || previous.mapping6 !== event.mapping6
             || previous.candidateType !== event.candidateType || !link.open) {
-          diagnostic('native.ice-stats', { peer, family: event.family, route: link.turn ? 'turn' : 'direct',
+          diagnostic('native.ice-stats', { ...link.trace, family: event.family, route: link.turn ? 'turn' : 'direct',
             candidateType: event.candidateType, remoteCandidateType: event.remoteCandidateType,
             probes: event.probes, mappings4: event.mappings4, mappings6: event.mappings6,
             mapping4: event.mapping4, mapping6: event.mapping6, pairs: event.pairs, failedPairs: event.failedPairs,
@@ -849,7 +852,8 @@ export class NativeTransport {
       if (other?.open) this.detail(other);
       else this.hooks.onLinkState(peer, 'closed');
     }
-    diagnostic('native.close', { ...link.trace, ...link.path, reason, source, lastStage: link.meshStage });
+    diagnostic('native.close', { ...link.trace, ...link.path, reason, source,
+      lastStage: link.meshStage, failure: link.meshFailure });
   }
 
   destroy(peer: string): void {

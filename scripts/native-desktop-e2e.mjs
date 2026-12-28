@@ -716,6 +716,10 @@ async function checkEncryptedRoom() {
     assert.ok(setup.some(d => d.engine === 'room' && d.stage === 'ready' && d.previous === 'confirm'));
     const close = log.find(d => d.name === 'native.close' && d.engine === 'easytier');
     assert.ok(close && ['peer', 'local'].includes(close.source));
+    if (close.source === 'local') {
+      assert.ok(setup.some(d => d.attempt === close.attempt && d.stage === 'failed'
+        && d.previous === close.lastStage && d.failure === close.failure));
+    }
     failures.push(...setup.filter(d => d.engine === 'easytier' && d.stage === 'failed'));
   }
   // The peer can receive the close before its own local setup completes.

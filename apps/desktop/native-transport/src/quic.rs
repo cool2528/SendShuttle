@@ -217,6 +217,9 @@ pub(super) fn run(session: &Session, offer: bool) -> Result<(), &'static str> {
                                 .unwrap()
                                 .insert(bus.fingerprint.get().unwrap().clone(), name);
                         }
+                        if let Some(stats) = peer.stats() {
+                            session.emit(stats);
+                        }
                         open = true;
                         session.state("open");
                     }
