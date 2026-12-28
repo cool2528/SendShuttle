@@ -53,6 +53,8 @@
 
 从 rc.15 开始，备用 STUN 域名共享 1 秒解析预算，并行查询后按原配置顺序选取合规的公网地址。双方交换完候选仍没有共同的 UDP 地址族时，立即结束本次 ICE 尝试。符合辅助打洞条件且两端均支持预热时，应用在 4 秒 ICE 检查期间加载本机 EasyTier 引擎。两端都就绪后才选定通道、分配相应的网络权限并创建实例。这样能避免启动快的一端过早发起握手。旧版对端未声明预热能力时，双方仍在选定通道后加载引擎。取消或协商失败会释放预加载的引擎。Windows 遇到 UDP 端口已占用会尝试端口池中的下一个端口。
 
+从 rc.16 开始，Mac 上的 EasyTier 通过 wazero 解释器运行内嵌的 WebAssembly 模块，避免执行动态生成的机器码。macOS 曾在加载引擎时以 `CODESIGNING 2 Invalid Page` 终止组网进程，离线回环也能复现。此改动覆盖本机端点和临时发现节点，保留系统的代码签名检查。Windows 和 Linux 仍由 wazero 自动选择运行方式。两种方式使用相同的网络协议。
+
 **诊断日志**　`native.punch` 表示已开始尝试。查看同一文件的 `transfer.complete`，`engine=easytier`、`route=direct`、`assisted=true` 表示辅助打洞成功，`engine=room`、`route=relay` 表示文件走房间加密转发。`requestedMode` 记录发起时的选择。多人发送时，`transfer.route` 的 `mixed` 表示本次发送有多种路径，请分别查看每个收件人的完成记录。
 
 排查跨网络连接时，两台电脑使用同一版 Native，保持默认设置，收发一次小文件，再分别从托盘导出连接诊断。先按 `engine` 和短标识 `attempt` 对齐同一次尝试。两端的计时起点不同，比较耗时请使用各端自己的 `elapsedMs` 或组网进程的 `helperMs`。
@@ -60,6 +62,7 @@
 | 记录 | 怎样判断 |
 | --- | --- |
 | `native.quic-ice` | `probes` 与 `mappings4/6` 分别记录发起的 STUN 采样和有效样本数。`localEnd/remoteEnd` 表示两端候选交换进度。`silentTimeout=true` 表示候选交换结束后持续未收到经认证的 ICE 请求或响应。 |
+| `native.mesh` 的 `identity` | EasyTier 和 Akkio 在加载前记录 `wasmRuntime`。Mac 应为 `interpreter`，Windows 和 Linux 应为 `auto`。这项记录只能确认构建时选择的策略。 |
 | `native.mesh` 的 `ice-local`、`stun-ready`、`ice-check`、`ice-result` | 依次查看本地候选、可用的 STUN 目标、对端候选和本轮检查结果。`eligible` 表示具备辅助打洞条件。`no-local-candidate` 表示本机未收集到可用地址，`no-common-family` 表示两端地址族不匹配。 |
 | `endpoint-warmup`、`assist`、`discovery-*`、`endpoint-*` | `discoveryHost=true` 的一端负责临时发现节点，与文件发送方向无关。`engineMs` 包含与 ICE 重叠的加载时间。配置、引擎加载、实例创建、实例启动分别留有记录。 |
 | `route-check`、`direct` | `controlTx/Rx` 是控制消息数，`stunTx/Rx` 和 `peerTx/Rx` 是打洞阶段发出或收到的数据报数，`*FirstMs` 是相对本次组网启动的首次收发时间。`peerRx` 只说明收到了来自预期地址的包。仅看到间接路由时 `seenViaNode` 也可为真，最终以一跳验证和文件完成记录为准。 |
@@ -228,7 +231,7 @@ bash scripts/native-network-check.sh
 ## 组网组件与许可
 
 - [Go 模块与依赖版本](../apps/desktop/mesh/go.mod)和 [校验值](../apps/desktop/mesh/go.sum)随源码发布。使用 [EasyTier Go SDK](https://github.com/EasyTier/EasyTier/tree/2d5d1c9ee8538dbed4e3111f4f19e73a279a7d3c/easytier-go) 的未修改内嵌核心，核心源码对应[该 SDK 记录的提交](https://github.com/EasyTier/EasyTier/tree/469614084533781d4352668042a31594718f604a)。Tailscale 使用 [tsnet](https://tailscale.com/docs/features/tsnet)。安装包的 `native-notices/Mesh.txt` 包含程序与依赖的许可。
-- [构建脚本](../apps/desktop/mesh/build.py)会校验 EasyTier Go SDK 的 `udp.go` 和 `listener.go`，在临时副本中修复 UDP 接收和 TCP 接入时并发读取就绪标记的问题。不会改写 Go 模块缓存。升级 SDK 时需复核这两处修改。直接运行 `go build` 会绕过修复。
+- [构建脚本](../apps/desktop/mesh/build.py)会校验 EasyTier Go SDK 的 `udp.go` 和 `listener.go`，在临时副本中修复 UDP 接收和 TCP 接入时并发读取就绪标记的问题。以 macOS 为目标时，还会核对 `internal/engine/compile.go` 的 SHA-256 并改用 `NewRuntimeConfigInterpreter`，保留进程内缓存。脚本不会改写 Go 模块缓存。升级 SDK 时需复核这些修改。直接运行 `go build` 会绕过修复。
 - 在 `apps/desktop/mesh` 执行 `python build.py test ./...` 可通过回环网络和本地控制服务验证两种通道，无需登录个人账号。Linux 上可另用 `python build.py test -race -timeout=240s ./...` 检查并发读写。设置 `CGO_ENABLED=0` 后用 `python build.py build sendshuttle-mesh` 重建独立程序，Windows 文件名添加 `.exe`。可将其放到桌面端主程序旁重新打包，macOS 需重新签名。仅构建普通版无需 Go。
 - `node scripts/native-desktop-e2e.mjs --mesh-only` 单独验证组网配对拒绝、取消、混合房间和自动换路。可附加 `--worker` 验证本地 Worker，附加 `--large` 发送 96 MiB 并验证暂停恢复。真实跨网表现仍与防火墙、NAT 和可用专网有关。
 
