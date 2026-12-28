@@ -1,222 +1,54 @@
-name: NativeP2P 桌面试验包
-
+name: rc.14 已签名的 EasyTier 回环验证
 on:
-  workflow_call:
-    inputs:
-      native_commit:
-        required: true
-        type: string
-      app_version:
-        required: true
-        type: string
-  workflow_dispatch:
-    inputs:
-      native_commit:
-        description: '包含 WebRTC SDK 的 cool2528/native-p2p 完整提交 SHA'
-        required: true
-        type: string
-
+  push:
+    branches: [ci/mesh-signed-rc14]
 permissions:
+  actions: read
   contents: read
-
 jobs:
-  desktop:
+  smoke:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2022, platform: windows-x64, bundle: 'nsis/SendShuttle Native_*.exe' }
-          - { os: macos-26, platform: macos-arm64, bundle: 'dmg/SendShuttle Native_*.dmg' }
-          - { os: macos-15-intel, platform: macos-x64, bundle: 'dmg/SendShuttle Native_*.dmg' }
-          - { os: ubuntu-24.04, platform: linux-x64, bundle: 'deb/SendShuttle Native_*.deb' }
-    defaults:
-      run:
-        shell: bash
-        working-directory: SendShuttle
+          - os: macos-26
+            arch: arm64
+            digest: 277a2b18f99ce9ea7f9c5a36620e87cefd6c002645170fc450ed1df9e35e4956
+          - os: macos-15-intel
+            arch: x64
+            digest: a29c93d0eceb142423f97aa4440ef00ed885f8be0d5870695fdbfb8f2648065f
     steps:
       - uses: actions/checkout@v4
         with:
-          path: SendShuttle
           persist-credentials: false
-      - name: 校验原生源码版本
+      - uses: actions/download-artifact@v4
+        with:
+          name: sendshuttle-native-macos-${{ matrix.arch }}
+          github-token: ${{ github.token }}
+          run-id: 51884106295
+          path: previous
+      - name: 原始 DMG 本机建链
         env:
-          NATIVE_COMMIT: ${{ inputs.native_commit }}
-        run: '[[ "$NATIVE_COMMIT" =~ ^[0-9a-f]{40}$ ]]'
-      - uses: actions/checkout@v4
-        with:
-          repository: cool2528/native-p2p
-          ref: ${{ inputs.native_commit }}
-          path: native-p2p
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: SendShuttle/package-lock.json
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.27.5'
-          cache-dependency-path: SendShuttle/apps/desktop/mesh/go.sum
-      - uses: dtolnay/rust-toolchain@stable
-      - name: 准备 GTK 和 WebKit
-        if: runner.os == 'Linux'
+          EXPECTED: ${{ matrix.digest }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf desktop-file-utils xvfb xauth dbus-x11
-      - name: 构建静态 OpenSSL
-        if: runner.os != 'Windows'
-        run: python ../native-p2p/scripts/ci_build.py dependencies --platform "${{ matrix.platform }}"
-      - uses: actions/checkout@v4
-        if: runner.os == 'Windows'
-        with:
-          repository: microsoft/vcpkg
-          ref: 127402f1c75bb3d5ff6bce04b285faa4930a5aca
-          path: vcpkg
-          persist-credentials: false
-      - name: 构建静态 OpenSSL，匹配 Rust 的动态 CRT
-        if: runner.os == 'Windows'
-        shell: pwsh
-        working-directory: vcpkg
-        run: |
-          $env:VCPKG_ROOT = $PWD.Path
-          .\bootstrap-vcpkg.bat -disableMetrics
-          .\vcpkg.exe install openssl:x64-windows-static-md
-          "OPENSSL_ROOT_DIR=$PWD\installed\x64-windows-static-md" >> $env:GITHUB_ENV
-      - name: 验证源码、运行传输测试并生成 SDK
-        env:
-          NATIVE_COMMIT: ${{ inputs.native_commit }}
-        run: |
-          test "$(git -C ../native-p2p rev-parse HEAD)" = "$NATIVE_COMMIT"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          npm ci
-          npm run typecheck
-          node --import tsx --test scripts/rtc.test.mjs
-          bash scripts/fetch-node-sidecar.sh
-          python scripts/prepare-native-transport.py --test
-          python ../native-p2p/scripts/package.py --sdk
-      - name: 检查组网程序和 EasyTier 网络层的并发读写
-        if: runner.os == 'Linux'
-        run: |
-          CGO_ENABLED=1 python apps/desktop/mesh/build.py test -race -timeout=240s \
-            ./... github.com/easytier/easytier/easytier-go/internal/reactor
-      - name: 同步发布版本
-        if: inputs.app_version != ''
-        env:
-          APP_VERSION: ${{ inputs.app_version }}
-        run: node scripts/set-version.mjs
-      - name: 使用已校验的 SDK 构建试用包
-        env:
-          APPLE_SIGNING_IDENTITY: '-'
-        run: |
-          sdk=(../native-p2p/dist/native-p2p-sdk-*-${{ matrix.platform }}.zip)
-          test "${#sdk[@]}" = 1
-          digest=$(awk -v file="$(basename "$sdk")" '$2 == file {print $1}' ../native-p2p/dist/SHA256.txt)
-          python scripts/prepare-native-transport.py --sdk "$sdk" --sdk-sha256 "$digest" --test --bundle
-      - name: 核对试用包资源，并用包内 Node 运行服务测试
-        run: |
-          bundle=apps/desktop/src-tauri/target/release/bundle
+          file=(previous/*.dmg)
+          echo "$EXPECTED  ${file[0]}" | shasum -a 256 -c -
           dest="$(mktemp -d)"
-          ext=""
-          case "$RUNNER_OS" in
-            Windows)
-              7z x "$bundle/nsis/SendShuttle Native_"*.exe "-o$(cygpath -w "$dest")"
-              bin="$dest"
-              resources="$dest"
-              ext=".exe"
-              ;;
-            Linux)
-              bash scripts/package-linux-deb.sh "$bundle/deb/SendShuttle Native_"*.deb "$bundle/deb"
-              dpkg-deb -x "$bundle/deb/SendShuttle Native_"*.deb "$dest"
-              bin="$dest/usr/bin"
-              resources="$dest/usr/lib/SendShuttle Native"
-              ;;
-            macOS)
-              hdiutil attach -readonly -nobrowse -mountpoint "$dest" "$bundle/dmg/SendShuttle Native_"*.dmg
-              trap 'hdiutil detach "$dest"' EXIT
-              app="$dest/SendShuttle Native.app"
-              codesign --verify --deep --strict "$app"
-              bin="$app/Contents/MacOS"
-              resources="$app/Contents/Resources"
-              ;;
-          esac
-          test -f "$bin/lumen-native$ext"
-          cmp apps/server/dist/index.mjs "$resources/server/server.mjs"
-          cmp apps/web/dist/index.html "$resources/web/index.html"
-          for file in apps/desktop/src-tauri/binaries/native-notices/*; do
-            cmp "$file" "$resources/native-notices/$(basename "$file")"
-          done
-          "$bin/lumen-native-peer$ext" --version
-          "$bin/sendshuttle-mesh$ext" --version
-          "$bin/lumen-native-node$ext" scripts/mesh-package-smoke.mjs
-          grep -q 'tailscale.com v' "$resources/native-notices/Mesh.txt"
-          grep -q 'easytier-go v' "$resources/native-notices/Mesh.txt"
-          grep -q 'SDK reactor' "$resources/native-notices/Mesh.txt"
-          "$bin/lumen-native-node$ext" scripts/smoke.mjs --bundled
-      - name: 在 Windows 临时运行器试装并卸载
-        if: runner.os == 'Windows'
-        shell: pwsh
+          hdiutil attach -readonly -nobrowse -mountpoint "$dest" "${file[0]}"
+          trap 'hdiutil detach "$dest"' EXIT
+          app="$dest/SendShuttle Native.app"
+          bin="$app/Contents/MacOS"
+          codesign --verify --deep --strict "$app"
+          codesign -d --verbose=2 --entitlements :- "$bin/sendshuttle-mesh"
+          "$bin/lumen-native-node" scripts/mesh-package-smoke.mjs
+      - name: 查看标准退出原因
+        if: failure()
         run: |
-          $installer = Get-ChildItem 'apps/desktop/src-tauri/target/release/bundle/nsis/SendShuttle Native_*.exe'
-          $dest = Join-Path $env:RUNNER_TEMP "lumen-native-$env:GITHUB_RUN_ID"
-          if (Test-Path -LiteralPath $dest) { throw "Install directory already exists" }
-          $setup = Start-Process -FilePath $installer.FullName -ArgumentList "/S /NS /D=$dest" -WindowStyle Hidden -Wait -PassThru
-          if ($setup.ExitCode) { throw "Installation failed" }
-          foreach ($name in 'lumen-native.exe','lumen-native-peer.exe','lumen-native-node.exe','sendshuttle-mesh.exe','uninstall.exe') {
-            if (!(Test-Path -LiteralPath (Join-Path $dest $name))) { throw "Missing $name" }
-          }
-          & "$dest\lumen-native-peer.exe" --version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$dest\sendshuttle-mesh.exe" --version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $remove = Start-Process -FilePath "$dest\uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
-          if ($remove.ExitCode -or (Test-Path -LiteralPath "$dest\lumen-native.exe")) { throw "Uninstall failed" }
-      - name: 在 Linux 临时运行器试装并卸载
-        if: runner.os == 'Linux'
-        run: |
-          sudo dpkg -i apps/desktop/src-tauri/target/release/bundle/deb/SendShuttle\ Native_*.deb
-          test -x /usr/bin/lumen-native
-          /usr/bin/lumen-native-peer --version
-          /usr/bin/sendshuttle-mesh --version
-          /usr/bin/lumen-native-node --version
-          xvfb-run -a dbus-run-session -- bash scripts/smoke-linux-desktop.sh lumen-native
-          sudo dpkg --purge lumen-native
-          test ! -e /usr/bin/lumen-native
-      - name: 验证浏览器双向收发和混合房间
-        run: |
-          node node_modules/playwright-core/cli.js install chromium firefox
-          node scripts/native-webrtc-e2e.mjs
-          SENDSHUTTLE_BROWSER=firefox node scripts/native-webrtc-e2e.mjs
-          node scripts/native-desktop-e2e.mjs --large --turn --mesh
-          WRANGLER_SEND_METRICS=false node scripts/native-desktop-e2e.mjs --worker --mesh
-      - name: 验证 Edge 双向收发
-        if: runner.os == 'Windows'
-        run: SENDSHUTTLE_BROWSER=edge node scripts/native-webrtc-e2e.mjs
-      - name: 收集发布安装包或完整试用包
-        env:
-          APP_VERSION: ${{ inputs.app_version }}
-        run: |
-          bundle='apps/desktop/src-tauri/target/release/bundle/${{ matrix.bundle }}'
-          files=("${bundle%%\**}"*."${bundle##*.}")
-          test "${#files[@]}" = 1
-          installer=${files[0]}
-          test -f "$installer"
-          if [[ -n "$APP_VERSION" ]]; then
-            name=$(basename "$installer")
-            [[ "$name" == "SendShuttle Native_${APP_VERSION}_"* ]]
-            mkdir -p release/preview
-            cp "$installer" "release/preview/${name/ /-}"
-          else
-            python scripts/package-native-preview.py --output release/preview --pair \
-              ../native-p2p/dist/native-p2p-sdk-*-${{ matrix.platform }}.zip "$installer"
-          fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sendshuttle-native-${{ matrix.platform }}
-          path: SendShuttle/release/preview/
-          if-no-files-found: error
-          retention-days: 7
+          python3 - <<'PY'
+          import pathlib,json
+          for p in (pathlib.Path.home()/'Library/Logs/DiagnosticReports').glob('sendshuttle-mesh*.ips'):
+              j=json.loads(p.read_text().split('\n',1)[1])
+              print('mesh',j.get('exception',{}).get('signal'),j.get('termination',{}).get('namespace'),j.get('termination',{}).get('indicator'))
+          PY
