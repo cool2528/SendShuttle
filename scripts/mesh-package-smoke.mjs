@@ -64,6 +64,13 @@ function event(i, kind, buf) {
     if (stage === 'failed') return finish(i + ' 建链失败 ' + msg.fields.previous + ' / ' + msg.fields.failure);
   } else if (msg.kind === 'signal') {
     const hello = msg.data.hello;
+    if (msg.data.kind === 'mesh' && hello?.engineReady) {
+      if (i !== 0 || !stages[i].has('endpoint-warmed') || Object.keys(hello).length !== 1) {
+        return finish('监听端的引擎就绪信号异常');
+      }
+      send(1, { op: 'signal', hello });
+      return;
+    }
     if (msg.data.kind !== 'mesh' || !hello?.ice?.candidates?.length ||
         hello.ice.candidates.some(c => c.split(' ')[4] !== '127.0.0.1' || !c.includes(' typ host'))) {
       return finish('发现非回环候选，已停止');
@@ -78,7 +85,7 @@ function event(i, kind, buf) {
       for (const j of [0, 1]) send(j, { op: 'confirm', accept: true });
     }
   } else if (msg.kind === 'state' && msg.state === 'open') {
-    for (const stage of ['identity', 'ice-result', 'endpoint-engine', 'virtual-tcp', 'tls', 'confirm', 'ready']) {
+    for (const stage of ['identity', 'ice-result', 'direct-sync', 'endpoint-engine', 'virtual-tcp', 'tls', 'confirm', 'ready']) {
       if (!stages[i].has(stage)) return finish(i + ' 缺少建链诊断 ' + stage);
     }
     opened[i] = true;

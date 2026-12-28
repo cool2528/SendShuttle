@@ -29,6 +29,8 @@ type hello struct {
 	ICE         *iceInfo `json:"ice,omitempty"`
 	Assist      bool     `json:"assist,omitempty"`
 	Warmup      bool     `json:"warmup,omitempty"`
+	DirectSync  bool     `json:"directSync,omitempty"`
+	EngineReady bool     `json:"engineReady,omitempty"`
 	Node        string   `json:"node,omitempty"`
 }
 

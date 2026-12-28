@@ -91,6 +91,13 @@ func checkTransport(t *testing.T, route string, a, b testHost, deny bool) {
 	}
 	a.send(command{Op: "signal", Hello: second.Data.Hello})
 	b.send(command{Op: "signal", Hello: first.Data.Hello})
+	if route == "easytier" {
+		ready := a.event("signal").Data.Hello
+		if !ready.EngineReady || ready.ICE != nil || ready.Certificate != nil || ready.Key != nil {
+			t.Fatal("expected only the listener engine readiness signal")
+		}
+		b.send(command{Op: "signal", Hello: ready})
+	}
 	left, right := a.event("pair"), b.event("pair")
 	if left.SAS != right.SAS || len(left.SAS) != 6 {
 		t.Fatal("mismatched verification code")

@@ -170,7 +170,7 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 	servers := assistServers(ctx, open, local)
 	p.trace.record("stun-ready", map[string]any{"stunEndpoints": len(servers)})
 	assist := len(servers) > 0
-	other, err := exchange(hello{Key: me.key.PublicKey().Bytes(), ICE: info, Assist: assist, Warmup: assist})
+	other, err := exchange(hello{Key: me.key.PublicKey().Bytes(), ICE: info, Assist: assist, Warmup: assist, DirectSync: true})
 	if err != nil {
 		return nil, err
 	}
@@ -261,11 +261,42 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 	if err != nil {
 		return nil, err
 	}
+	// Without agreePath a fast dialer can exhaust its first handshake
+	// while the listener is still compiling. Keep ICE checks concurrent
+	// and synchronize only after a direct pair has been nominated.
+	if sockets == nil && other.DirectSync {
+		if err := startup.wait(ctx, prepareEngine(ctx, p.trace)); err != nil {
+			return nil, err
+		}
+		defer startup.release()
+		if err := p.syncDirect(ctx, open.Server); err != nil {
+			return nil, err
+		}
+	}
 	wire, err := easyTier(ctx, conn, open.Server, name, secret, startup)
 	if err == nil {
 		agent = nil
 	}
 	return wire, err
+}
+
+func (p *peer) syncDirect(ctx context.Context, server bool) error {
+	p.trace.enter("direct-sync")
+	if server {
+		return p.event(map[string]any{"kind": "signal", "data": map[string]any{
+			"kind": "mesh", "hello": map[string]bool{"engineReady": true},
+		}})
+	}
+	// This hint never replaces the peer certificate or the ICE credentials.
+	select {
+	case msg := <-p.signal:
+		if !msg.EngineReady {
+			return errProtocol
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type candidateSet struct {

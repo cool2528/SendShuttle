@@ -55,6 +55,8 @@
 
 从 rc.16 开始，Mac 上的 EasyTier 通过 wazero 解释器运行内嵌的 WebAssembly 模块，避免执行动态生成的机器码。macOS 曾在加载引擎时以 `CODESIGNING 2 Invalid Page` 终止组网进程，离线回环也能复现。此改动覆盖本机端点和临时发现节点，保留系统的代码签名检查。Windows 和 Linux 仍由 wazero 自动选择运行方式。两种方式使用相同的网络协议。
 
+没有可用的辅助通道时，支持 `directSync` 的两端在 EasyTier 的 ICE 直连成功后并行加载引擎。进入 `direct-sync` 阶段时，监听端通过原有信令通知另一端引擎已就绪，拨号端再发起握手。就绪信号只用于协调启动，不改变对端身份、连接路径或文件传输权限。旧版不参与这一步。能使用辅助通道时，仍按 rc.15 的流程并行预热和检查。
+
 **诊断日志**　`native.punch` 表示已开始尝试。查看同一文件的 `transfer.complete`，`engine=easytier`、`route=direct`、`assisted=true` 表示辅助打洞成功，`engine=room`、`route=relay` 表示文件走房间加密转发。`requestedMode` 记录发起时的选择。多人发送时，`transfer.route` 的 `mixed` 表示本次发送有多种路径，请分别查看每个收件人的完成记录。
 
 排查跨网络连接时，两台电脑使用同一版 Native，保持默认设置，收发一次小文件，再分别从托盘导出连接诊断。先按 `engine` 和短标识 `attempt` 对齐同一次尝试。两端的计时起点不同，比较耗时请使用各端自己的 `elapsedMs` 或组网进程的 `helperMs`。
