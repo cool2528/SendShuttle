@@ -51,7 +51,22 @@
 
 双方各自检查 EasyTier 的下一跳和跳数，确认到达对方的一跳直连后先断开辅助通道，再建立文件连接并核对安全码。受限网络仍可能无法打通。这时会继续尝试双方支持的其他线路。房间加密转发使用独立通道（`SST1`），需要双方确认。
 
+从 rc.15 开始，备用 STUN 域名在同一秒内并行解析，按原配置顺序选取合规的公网地址。双方交换完候选仍没有共同的 UDP 地址族时，立即结束本次 ICE 尝试。符合辅助打洞条件时，应用在 4 秒 ICE 检查期间加载本机 EasyTier 引擎。等双方选定通道后才为它分配相应的网络权限、创建实例。取消或协商失败会释放预加载的引擎。Windows 遇到 UDP 端口已占用会尝试端口池中的下一个端口。
+
 **诊断日志**　`native.punch` 表示已开始尝试。查看同一文件的 `transfer.complete`，`engine=easytier`、`route=direct`、`assisted=true` 表示辅助打洞成功，`engine=room`、`route=relay` 表示文件走房间加密转发。`requestedMode` 记录发起时的选择。多人发送时，`transfer.route` 的 `mixed` 表示本次发送有多种路径，请分别查看每个收件人的完成记录。
+
+排查跨网络连接时，两台电脑使用同一版 Native，保持默认设置，收发一次小文件，再分别从托盘导出连接诊断。先按 `engine` 和短标识 `attempt` 对齐同一次尝试。两端的计时起点不同，比较耗时请使用各端自己的 `elapsedMs` 或组网进程的 `helperMs`。
+
+| 记录 | 怎样判断 |
+| --- | --- |
+| `native.quic-ice` | `probes` 与 `mappings4/6` 分别记录发起的 STUN 采样和有效样本数。`localEnd/remoteEnd` 表示两端候选交换进度。`silentTimeout=true` 表示候选交换结束后持续未收到经认证的 ICE 请求或响应。 |
+| `native.mesh` 的 `ice-local`、`stun-ready`、`ice-check`、`ice-result` | 依次查看本地候选、可用的 STUN 目标、对端候选和本轮检查结果。`eligible` 表示具备辅助打洞条件。`no-local-candidate` 表示本机未收集到可用地址，`no-common-family` 表示两端地址族不匹配。 |
+| `endpoint-warmup`、`assist`、`discovery-*`、`endpoint-*` | `discoveryHost=true` 的一端负责临时发现节点，与文件发送方向无关。`engineMs` 包含与 ICE 重叠的加载时间。配置、引擎加载、实例创建、实例启动分别留有记录。 |
+| `route-check`、`direct` | `controlTx/Rx` 是控制消息数，`stunTx/Rx` 和 `peerTx/Rx` 是打洞阶段发出或收到的数据报数，`*FirstMs` 是相对本次组网启动的首次收发时间。`peerRx` 只说明收到了来自预期地址的包。仅看到间接路由时 `seenViaNode` 也可为真，最终以一跳验证和文件完成记录为准。 |
+| `failed`、`ipc-stop` 和 `native.close` | `previous` 或 `lastStage` 标出失败前的阶段。`busyPorts`、`bindFailures`、`blockedIP/Port`、`writeErrors`、`socketErrno` 区分端口冲突、策略限制和套接字错误。进程提前退出时尽量记录退出码或 Unix 信号。`source=peer` 表示收到对方的关闭通知，需对照另一端的记录。 |
+| `native.pair`、`native.confirm` 和 `native.open` | `waitMs` 是本端从收到安全码到作出选择的时间。`pairToOpenMs` 还包含等待对方确认的时间。 |
+
+新增的组网诊断只在本机记录，不向房间发送。日志不输出地址、密钥、证书、安全码、完整信令、原始错误文本或文件内容。收发计数只覆盖建链期间，不能据此计算文件流量或判定 NAT 类型。
 
 **Tailscale（可选）**　在进入云端房间前，两端分别在「设置 → 文件传输 → 自定义直连协议」点「去授权」。系统浏览器会打开 Tailscale 官方登录页，授权后会添加一个名为 SendShuttle 的应用节点。双方设备需在同一个允许互访的专网中。如果两台电脑都已授权却不在同一专网，应用会继续尝试其他可用线路，无需切换账号。
 
@@ -77,7 +92,7 @@
 
 ## 使用预编译 SDK 构建
 
-SendShuttle Native `1.2.0-rc.14` 使用 [NativeP2P 提交 `d2b7ad0`](https://github.com/cool2528/native-p2p/tree/d2b7ad064b409164b8f90a9c25db1fb65986b251)。该提交包含 Windows 双栈修复，并允许在首个 STUN 服务无响应时继续收集备用映射。请使用此提交的源码或对应 SDK，可在 SDK 的 `DELIVERY.json` 中核对 `git_revision`。
+SendShuttle Native `1.2.0-rc.15` 使用 [NativeP2P 提交 `2bfa956`](https://github.com/cool2528/native-p2p/tree/2bfa956bb0b16a263e9093b2afe47507fa75f9d6)。该提交包含 Windows 双栈修复、备用 STUN 采样和 QUIC 建链诊断。请使用此提交的源码或对应 SDK，可在 SDK 的 `DELIVERY.json` 中核对 `git_revision`。
 
 双方均声明支持备用直连时，QUIC 在双方交换完所有候选后连续 8 秒没有收到任何经过认证的 ICE 请求或响应，就可以提前尝试备用直连。已收到认证流量、候选未交换完成和旧版客户端连接均保留原 30 秒上限。拒绝配对或身份验证失败仍会终止发送。
 
