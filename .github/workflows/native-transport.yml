@@ -34,7 +34,7 @@ jobs:
           echo "$EXPECTED  ${file[0]}" | shasum -a 256 -c -
           dest="$(mktemp -d)"
           hdiutil attach -readonly -nobrowse -mountpoint "$dest" "${file[0]}"
-          trap 'hdiutil detach "$dest"' EXIT
+          trap 'hdiutil detach "$dest" || { sleep 2; hdiutil detach "$dest"; }' EXIT
           app="$dest/SendShuttle Native.app"
           bin="$app/Contents/MacOS"
           codesign --verify --deep --strict "$app"
