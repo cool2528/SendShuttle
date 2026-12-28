@@ -224,13 +224,18 @@ pub(super) fn run(session: &Session, offer: bool) -> Result<(), &'static str> {
                     _ => {}
                 },
                 Q::Error(code) => {
+                    if !open {
+                        if let Some(stats) = peer.stats() {
+                            session.emit(stats);
+                        }
+                    }
                     return Err(match code {
                         4 => "authentication",
                         5 => "rejected",
                         6 => "ice",
                         7 => "timeout",
                         _ => "quic",
-                    })
+                    });
                 }
                 Q::Prepared(id, attempt, result) => {
                     let Some(file) = pending.0.get_mut(&id).filter(|p| p.task.attempt == attempt)
@@ -418,7 +423,7 @@ pub(super) fn run(session: &Session, offer: bool) -> Result<(), &'static str> {
             }
             Ok(Message::Rtc(_)) => unreachable!(),
         }
-        if open && Instant::now() >= next_stats {
+        if Instant::now() >= next_stats {
             if let Some(stats) = peer.stats() {
                 session.emit(stats);
             }

@@ -3,7 +3,7 @@
 use super::*;
 use ffi::RtcEvent;
 use std::io::{self, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 
 const MAX_FRAME: usize = 64 * 1024;
 const SESSION_LEN: usize = 16;
@@ -17,7 +17,8 @@ pub(super) struct Mesh {
 }
 
 struct Process {
-    child: Mutex<Child>,
+    child: Arc<Mutex<Child>>,
+    reader_done: Arc<AtomicBool>,
     writer: Mutex<Option<ChildStdin>>,
     subscribers: Subscribers,
     reader: Option<JoinHandle<()>>,
@@ -55,16 +56,34 @@ impl Mesh {
             .spawn()?;
         let writer = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
+        let child = Arc::new(Mutex::new(child));
+        let monitor = child.clone();
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let done = reader_done.clone();
         let subscribers = Subscribers::default();
         let sessions = subscribers.clone();
         let reader = thread::spawn(move || {
-            while read_frame(&mut output, &sessions).is_ok() {}
-            for (_, bus) in sessions.lock().unwrap().drain() {
-                bus.post(Message::Rtc(RtcEvent::Error("mesh-closed")));
+            let err = loop {
+                if let Err(err) = read_frame(&mut output, &sessions) {
+                    break err;
+                }
+            };
+            done.store(true, Ordering::Release);
+            let pending = std::mem::take(&mut *sessions.lock().unwrap());
+            if pending.is_empty() {
+                return;
+            }
+            // The pipe can close just before the OS makes the exit status available.
+            let status = poll_exit(&monitor, Duration::from_millis(100));
+            let (reason, fields) = reader_failure(&err, status);
+            for bus in pending.into_values() {
+                bus.post(Message::Rtc(RtcEvent::MeshDiagnostic(fields.clone())));
+                bus.post(Message::Rtc(RtcEvent::Error(reason)));
             }
         });
         Ok(Process {
-            child: Mutex::new(child),
+            child,
+            reader_done,
             writer: Mutex::new(Some(writer)),
             subscribers,
             reader: Some(reader),
@@ -82,13 +101,14 @@ impl Mesh {
         }
         let mut running = self.process.lock().unwrap();
         if let Some(proc) = running.as_ref() {
-            if proc
-                .child
-                .lock()
-                .unwrap()
-                .try_wait()
-                .map_err(|_| "mesh-closed")?
-                .is_some()
+            if proc.reader_done.load(Ordering::Acquire)
+                || proc
+                    .child
+                    .lock()
+                    .unwrap()
+                    .try_wait()
+                    .map_err(|_| "mesh-process")?
+                    .is_some()
             {
                 *running = None;
             }
@@ -98,6 +118,9 @@ impl Mesh {
         }
         let process = running.as_ref().unwrap().clone();
         let mut sessions = process.subscribers.lock().unwrap();
+        if process.reader_done.load(Ordering::Acquire) {
+            return Err("mesh-ipc-read");
+        }
         if sessions.len() >= LIMIT {
             return Err("overloaded");
         }
@@ -110,7 +133,7 @@ impl Mesh {
         };
         let cfg = &session.host.config;
         peer.command(json!({
-            "op":"open", "engine":engine, "server":offer, "assist":session.assist,
+            "op":"open", "engine":engine, "server":offer, "assist":session.assist, "diagnostics":true,
             "options":{"stun":cfg.stun, "ports":cfg.ports, "bind":cfg.bind_address}
         }))?;
         Ok(peer)
@@ -122,16 +145,48 @@ impl Mesh {
     }
 }
 
+fn poll_exit(child: &Mutex<Child>, budget: Duration) -> Option<ExitStatus> {
+    let until = Instant::now() + budget;
+    loop {
+        match child.lock().unwrap().try_wait() {
+            Ok(None) if Instant::now() < until => {}
+            result => return result.ok().flatten(),
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn reader_failure(err: &io::Error, status: Option<ExitStatus>) -> (&'static str, Value) {
+    let failure = match err.kind() {
+        io::ErrorKind::UnexpectedEof => "eof",
+        io::ErrorKind::InvalidData => "frame",
+        _ => "read",
+    };
+    let mut fields = json!({"stage":"ipc-stop","failure":failure});
+    if let Some(status) = status {
+        fields["exitCode"] = json!(status.code());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            fields["exitSignal"] = json!(status.signal());
+        }
+    }
+    let reason = if failure == "frame" {
+        "mesh-format"
+    } else if status.is_some() {
+        "mesh-process"
+    } else {
+        "mesh-ipc-read"
+    };
+    (reason, fields)
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         // EOF asks the helper to tear down its virtual stacks and tsnet.
         self.writer.get_mut().unwrap().take();
-        let child = self.child.get_mut().unwrap();
-        let until = Instant::now() + Duration::from_millis(500);
-        while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
-            thread::sleep(Duration::from_millis(10));
-        }
-        if !matches!(child.try_wait(), Ok(Some(_))) {
+        if poll_exit(&self.child, Duration::from_millis(500)).is_none() {
+            let mut child = self.child.lock().unwrap();
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -159,6 +214,9 @@ fn read_frame(r: &mut impl Read, sessions: &Subscribers) -> io::Result<()> {
             let ev: Value = serde_json::from_slice(&data)?;
             match ev["kind"].as_str() {
                 Some("signal") => RtcEvent::Signal(ev["data"].clone()),
+                Some("diagnostic") if ev["fields"]["stage"].is_string() => {
+                    RtcEvent::MeshDiagnostic(ev["fields"].clone())
+                }
                 Some("path") if ev["stage"] == "assisting" => RtcEvent::Assisting,
                 Some("pair") => {
                     RtcEvent::Pair(ev["sas"].as_str().ok_or(io::ErrorKind::InvalidData)?.into())
@@ -167,7 +225,8 @@ fn read_frame(r: &mut impl Read, sessions: &Subscribers) -> io::Result<()> {
                 Some("error") if ev["reason"] == "authentication" => {
                     RtcEvent::Error("authentication")
                 }
-                _ => RtcEvent::Error("mesh-closed"),
+                Some("error") => RtcEvent::Error("mesh-closed"),
+                _ => RtcEvent::Error("mesh-format"),
             }
         }
         1 => RtcEvent::Text(data),
@@ -195,7 +254,7 @@ impl Peer {
             .as_mut()
             .unwrap()
             .write_all(&frame)
-            .map_err(|_| "mesh-closed")
+            .map_err(|_| "mesh-ipc-write")
     }
 
     pub(super) fn command(&self, cmd: Value) -> Result<(), &'static str> {
@@ -212,5 +271,38 @@ impl Drop for Peer {
     fn drop(&mut self) {
         self.process.subscribers.lock().unwrap().remove(&self.id);
         let _ = self.command(json!({"op":"close"}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_ipc_is_distinct_from_process_exit() {
+        let eof = io::Error::from(io::ErrorKind::UnexpectedEof);
+        let (reason, fields) = reader_failure(&eof, None);
+        assert_eq!(reason, "mesh-ipc-read");
+        assert_eq!(fields["stage"], "ipc-stop");
+        assert!(fields.get("exitCode").is_none());
+        let invalid = io::Error::from(io::ErrorKind::InvalidData);
+        assert_eq!(reader_failure(&invalid, None).0, "mesh-format");
+
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw(9)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(2)
+        };
+        let (reason, fields) = reader_failure(&eof, Some(status));
+        assert_eq!(reason, "mesh-process");
+        #[cfg(unix)]
+        assert_eq!(fields["exitSignal"], 9);
+        #[cfg(windows)]
+        assert_eq!(fields["exitCode"], 2);
     }
 }

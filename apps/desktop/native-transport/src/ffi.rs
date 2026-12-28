@@ -148,6 +148,7 @@ unsafe fn bytes<'a>(data: *const u8, n: usize) -> &'a [u8] {
 
 pub enum RtcEvent {
     Assisting,
+    MeshDiagnostic(Value),
     Pair(String),
     Confirm(bool),
     Signal(Value),
@@ -637,7 +638,18 @@ impl<'a> Quic<'a> {
             unsafe { np2p_diagnostics_json(self.engine, buf.as_mut_ptr().cast(), buf.len()) };
         let d: Value = serde_json::from_slice(buf.get(..size as usize)?).ok()?;
         Some(json!({"kind":"quic-stats","rttMs":d["rtt_ema_ms"],
-            "bytesSent":d["stream_bytes_sent"],"bytesReceived":d["stream_bytes_received"]}))
+        "bytesSent":d["stream_bytes_sent"],"bytesReceived":d["stream_bytes_received"],
+        "ice":{
+            "state":d["ice_state"],"profile":d["nat_profile"],
+            "pairs":d["ice_candidate_pairs"],"failedPairs":d["ice_failed_candidate_pairs"],
+            "requests":d["binding_requests_authenticated"],"responses":d["check_responses_authenticated"],
+            "stunTargets":d["stun_targets"],"probes":d["stun_probes"],
+            "mappings4":d["stun_samples_v4"],"mappings6":d["stun_samples_v6"],
+            "ordered":d["stun_ordered"],"peerExpected":d["remote_stun_expected"],
+            "peerSamples":d["remote_stun_samples"],"peerComplete":d["remote_stun_complete"],
+            "localEnd":d["local_ice_end"],"remoteEnd":d["remote_ice_end"],
+            "silentTimeout":d["ice_silent_timeout"]
+        }}))
     }
 
     pub fn pause(&self, tid: u64, paused: bool) -> bool {

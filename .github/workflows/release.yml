@@ -233,7 +233,7 @@ jobs:
     needs: prepare
     uses: ./.github/workflows/native-transport.yml
     with:
-      native_commit: d2b7ad064b409164b8f90a9c25db1fb65986b251 # NativeP2P v0.4.2 + dual-stack, backup STUN and silent ICE timeout
+      native_commit: 2bfa956bb0b16a263e9093b2afe47507fa75f9d6 # NativeP2P v0.4.2 + dual-stack, backup STUN and ICE diagnostics
       app_version: ${{ needs.prepare.outputs.version }}
 
   publish:

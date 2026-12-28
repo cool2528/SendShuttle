@@ -566,6 +566,9 @@ impl Channel<'_> {
         match msg {
             Message::Rtc(event) => match event {
                 RtcEvent::Assisting => self.session.emit(json!({"kind":"assisting"})),
+                RtcEvent::MeshDiagnostic(fields) => self.session.emit(json!({
+                    "kind":"mesh-diagnostic", "fields":fields
+                })),
                 RtcEvent::Pair(sas) => self.session.emit(json!({"kind":"pair", "sas":sas})),
                 RtcEvent::Confirm(accept) => {
                     if let Peer::Mesh(peer) = &self.peer {

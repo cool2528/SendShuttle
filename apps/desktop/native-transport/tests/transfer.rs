@@ -79,6 +79,13 @@ impl Pair {
             }
             if event["kind"] == "signal" {
                 self.command(1 - side, json!({"op":"signal","data":event["data"]}));
+            } else if event["kind"] == "mesh-diagnostic" {
+                let fields = &event["fields"];
+                assert!(
+                    fields["stage"].is_string() && fields["helperMs"].is_u64(),
+                    "{event}"
+                );
+                assert!(!fields.to_string().contains("127.0.0.1"));
             } else if !matches!(
                 event["kind"].as_str(),
                 Some("stats" | "quic-stats" | "prepared" | "window")
