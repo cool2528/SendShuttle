@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"syscall"
@@ -118,12 +119,19 @@ func (s *punchSockets) BindUDP(ctx context.Context, o platform.UDPBindOptions) (
 	if high < low {
 		return nil, errProtocol
 	}
+	// Winsock returns WSAEADDRINUSE. Go's syscall.EADDRINUSE on
+	// Windows is a distinct, synthetic POSIX value.
+	busy := syscall.EADDRINUSE
+	if runtime.GOOS == "windows" {
+		const wsaAddrInUse syscall.Errno = 10048
+		busy = wsaAddrInUse
+	}
 	count := high - low + 1
 	first := rand.IntN(count)
 	for i := range min(count, 16) {
 		o.LocalAddr.Port = low + (first+i)%count
 		conn, err := s.udp.BindUDP(ctx, o)
-		if errors.Is(err, syscall.EADDRINUSE) {
+		if errors.Is(err, busy) {
 			continue
 		}
 		if err != nil {
@@ -131,7 +139,7 @@ func (s *punchSockets) BindUDP(ctx context.Context, o platform.UDPBindOptions) (
 		}
 		return &punchPacket{PacketConn: conn, policy: s}, nil
 	}
-	return nil, syscall.EADDRINUSE
+	return nil, busy
 }
 
 type punchPacket struct {
