@@ -152,6 +152,7 @@ jobs:
           done
           "$bin/lumen-native-peer$ext" --version
           "$bin/sendshuttle-mesh$ext" --version
+          "$bin/lumen-native-node$ext" scripts/mesh-package-smoke.mjs
           grep -q 'tailscale.com v' "$resources/native-notices/Mesh.txt"
           grep -q 'easytier-go v' "$resources/native-notices/Mesh.txt"
           grep -q 'SDK reactor' "$resources/native-notices/Mesh.txt"
