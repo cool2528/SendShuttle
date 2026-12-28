@@ -189,19 +189,26 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 	fields := remote.fields()
 	fields["peerAssist"] = other.Assist
 	fields["eligible"] = sockets != nil
-	p.trace.record("ice-check", fields)
 	// Both lists are complete (no trickle ICE). No UDP pair can be formed
 	// if one endpoint only has IPv4 and the other only has IPv6.
 	if !local.overlaps(remote) {
+		p.trace.record("ice-check", fields)
 		p.trace.record("ice-result", map[string]any{"pairs": 0, "nominated": false, "iceResult": "no-common-family"})
 		return nil, errNoFamily
 	}
 	check := ctx
+	startup := engineStartup{trace: p.trace}
 	if sockets != nil {
+		// Both paths require this engine. Load the local module during
+		// the four-second ICE window without starting a second network.
+		warm, stop := context.WithCancel(ctx)
+		defer stop()
+		startup.prepare(warm)
 		var cancel context.CancelFunc
 		check, cancel = context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 	}
+	p.trace.record("ice-check", fields)
 	conn, err := nominate(check, agent, other.ICE, open.Server)
 	if errors.Is(err, ice.ErrCanceledByCaller) && check.Err() != nil {
 		err = check.Err()
@@ -239,13 +246,13 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 			if e = p.path("assisting"); e != nil {
 				return nil, e
 			}
-			return assistedLink(ctx, control, open.Server, name, secret, sockets, p.trace)
+			return assistedLink(ctx, control, open.Server, name, secret, sockets, startup)
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	wire, err := easyTier(ctx, conn, open.Server, name, secret, p.trace)
+	wire, err := easyTier(ctx, conn, open.Server, name, secret, startup)
 	if err == nil {
 		agent = nil
 	}

@@ -88,7 +88,7 @@ func (s *easyStream) Close() error {
 
 // A new pair gets its own EasyTier network. Only one TCP port is exposed,
 // even to the authenticated peer. No TUN, system routes or public relay.
-func easyTier(ctx context.Context, stream net.Conn, server bool, name, secret string, trace *setupTrace) (net.Conn, error) {
+func easyTier(ctx context.Context, stream net.Conn, server bool, name, secret string, startup engineStartup) (net.Conn, error) {
 	local := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 11010}
 	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 11011}
 	b := easyConfig(server, name, secret).SecureMode()
@@ -99,7 +99,7 @@ func easyTier(ctx context.Context, stream net.Conn, server bool, name, secret st
 		b.AddPeers("udp://" + remote.String())
 	}
 	factory := &directSockets{link: &datagrams{stream, local, remote}}
-	return startEasyTier(ctx, server, factory, b, trace)
+	return startup.startEasyTier(ctx, server, factory, b)
 }
 
 // A relay session can open just one kind of socket. The address visible to
@@ -134,7 +134,7 @@ func viaGateway(ctx context.Context, server bool, name, secret string, dial func
 	// network remains encrypted and the file stream still requires mutual TLS
 	// and a matching code before either side can send file data.
 	b := easyConfig(server, name, secret).AddPeers("tcp://" + gatewayAlias)
-	return startEasyTier(ctx, server, &gatewaySockets{dial: dial}, b, trace)
+	return engineStartup{trace: trace}.startEasyTier(ctx, server, &gatewaySockets{dial: dial}, b)
 }
 
 func easyConfig(server bool, name, secret string) *et.InstanceConfigBuilder {
@@ -147,14 +147,69 @@ func easyConfig(server bool, name, secret string) *et.InstanceConfigBuilder {
 		P2P(et.P2PPolicy{Disable: true}).HolePunching(et.HolePunchingPolicy{}).Encryption(true)
 }
 
-func startInstance(ctx context.Context, factory platform.SocketFactory, b *et.InstanceConfigBuilder, trace *setupTrace, role string) (*et.Host, *et.Instance, error) {
+type engineStartup struct {
+	trace *setupTrace
+	ready <-chan preparedEngine
+}
+
+type preparedEngine struct {
+	host    *et.Host
+	sockets *endpointSockets
+	elapsed time.Duration
+	err     error
+}
+
+// An engine has no network instance until CreateInstance. It starts with
+// no link. Install precisely one socket policy after both peers agree.
+type endpointSockets struct{ platform.SocketFactory }
+
+func newEngine(ctx context.Context, factory platform.SocketFactory) (*et.Host, error) {
+	return et.New(ctx, et.Options{Platform: platform.Services{Sockets: factory}})
+}
+
+func (s *engineStartup) prepare(ctx context.Context) {
+	s.trace.enter("endpoint-warmup")
+	ready := make(chan preparedEngine)
+	s.ready = ready
+	go func() {
+		start := time.Now()
+		sockets := &endpointSockets{&directSockets{}}
+		host, err := newEngine(ctx, sockets)
+		// Ownership only passes to the setup goroutine on a successful
+		// handoff. Cancellation or a failed path agreement releases the host.
+		select {
+		case ready <- preparedEngine{host, sockets, time.Since(start), err}:
+		case <-ctx.Done():
+			if host != nil {
+				host.Close(context.Background())
+			}
+		}
+	}()
+}
+
+func (s engineStartup) engine(ctx context.Context, factory platform.SocketFactory) (*et.Host, error) {
+	if s.ready == nil {
+		return newEngine(ctx, factory)
+	}
+	select {
+	case r := <-s.ready:
+		s.trace.record("endpoint-warmed", map[string]any{"engineMs": r.elapsed.Milliseconds(), "loaded": r.err == nil})
+		r.sockets.SocketFactory = factory
+		return r.host, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s engineStartup) startInstance(ctx context.Context, factory platform.SocketFactory, b *et.InstanceConfigBuilder, role string) (*et.Host, *et.Instance, error) {
+	trace := s.trace
 	trace.enter(role + "-config")
 	cfg, err := b.Build()
 	if err != nil {
 		return nil, nil, err
 	}
 	trace.enter(role + "-engine")
-	host, err := et.New(ctx, et.Options{Platform: platform.Services{Sockets: factory}})
+	host, err := s.engine(ctx, factory)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -171,12 +226,12 @@ func startInstance(ctx context.Context, factory platform.SocketFactory, b *et.In
 	return host, instance, nil
 }
 
-func startEasyTier(ctx context.Context, server bool, factory platform.SocketFactory, b *et.InstanceConfigBuilder, trace *setupTrace) (net.Conn, error) {
-	host, instance, err := startInstance(ctx, factory, b, trace, "endpoint")
+func (s engineStartup) startEasyTier(ctx context.Context, server bool, factory platform.SocketFactory, b *et.InstanceConfigBuilder) (net.Conn, error) {
+	host, instance, err := s.startInstance(ctx, factory, b, "endpoint")
 	if err != nil {
 		return nil, err
 	}
-	trace.enter("virtual-tcp")
+	s.trace.enter("virtual-tcp")
 	return connectInstance(ctx, host, instance, server)
 }
 

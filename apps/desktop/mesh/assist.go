@@ -90,7 +90,7 @@ func discovery(ctx context.Context, control net.Conn, server bool, name, secret 
 	b := et.NewInstanceConfigBuilder("aux-" + name).NetworkSecret(secret).SecureMode().
 		AddListeners("tcp://" + gatewayAlias).STUNServers().STUNServersV6().
 		P2P(et.P2PPolicy{Disable: true}).HolePunching(et.HolePunchingPolicy{})
-	host, _, err := startInstance(ctx, n, b, trace, "discovery")
+	host, _, err := engineStartup{trace: trace}.startInstance(ctx, n, b, "discovery")
 	if err != nil {
 		local.Close()
 		inside.Close()
@@ -142,7 +142,8 @@ func waitDirect(ctx context.Context, instance *et.Instance, target string, trace
 	}
 }
 
-func assistedLink(ctx context.Context, control net.Conn, server bool, name, secret string, sockets *punchSockets, trace *setupTrace) (net.Conn, error) {
+func assistedLink(ctx context.Context, control net.Conn, server bool, name, secret string, sockets *punchSockets, startup engineStartup) (net.Conn, error) {
+	trace := startup.trace
 	if trace != nil {
 		trace.udp = &sockets.stats
 		sockets.stats.start = trace.start
@@ -171,7 +172,7 @@ func assistedLink(ctx context.Context, control net.Conn, server bool, name, secr
 		AddPeers("tcp://" + gatewayAlias).
 		STUNServers(sockets.servers()...).P2P(et.P2PPolicy{Need: true}).
 		HolePunching(et.HolePunchingPolicy{UDP: true})
-	host, instance, err := startInstance(ctx, sockets, b, trace, "endpoint")
+	host, instance, err := startup.startInstance(ctx, sockets, b, "endpoint")
 	if err != nil {
 		stop()
 		return nil, err

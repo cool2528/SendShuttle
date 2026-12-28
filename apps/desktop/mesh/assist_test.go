@@ -152,7 +152,9 @@ func TestAssistedEasyTier(t *testing.T) {
 				}
 				return nil
 			}}
-			r.conn, r.err = assistedLink(ctx, room, r.server, "ss-test", "pair-secret", sockets, trace)
+			startup := engineStartup{trace: trace}
+			startup.prepare(ctx)
+			r.conn, r.err = assistedLink(ctx, room, r.server, "ss-test", "pair-secret", sockets, startup)
 			ch <- r
 		}()
 	}
@@ -164,7 +166,7 @@ func TestAssistedEasyTier(t *testing.T) {
 		}
 		defer r.conn.Close()
 		if slices.Contains(r.stages, "discovery-engine") != r.server ||
-			!slices.Contains(r.stages, "endpoint-start") ||
+			!slices.Contains(r.stages, "endpoint-warmed") || !slices.Contains(r.stages, "endpoint-start") ||
 			!slices.Contains(r.stages, "virtual-tcp") || r.direct == nil {
 			t.Fatalf("incomplete discovery stages: %v", r.stages)
 		}

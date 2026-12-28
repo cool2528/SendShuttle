@@ -47,7 +47,9 @@ func TestRestrictedEasyTier(t *testing.T) {
 				results <- attempt{nil, err}
 				return
 			}
-			conn, err := easyTier(ctx, c, server, "ss-test", "test-only-secret", nil)
+			startup := engineStartup{}
+			startup.prepare(ctx)
+			conn, err := easyTier(ctx, c, server, "ss-test", "test-only-secret", startup)
 			results <- attempt{conn, err}
 		}()
 	}
