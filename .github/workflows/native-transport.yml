@@ -13,12 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26
+          - os: macos-15
             arch: arm64
             digest: 277a2b18f99ce9ea7f9c5a36620e87cefd6c002645170fc450ed1df9e35e4956
-          - os: macos-15-intel
-            arch: x64
-            digest: a29c93d0eceb142423f97aa4440ef00ed885f8be0d5870695fdbfb8f2648065f
     steps:
       - uses: actions/checkout@v4
         with:
