@@ -55,6 +55,11 @@ function event(i, kind, buf) {
     if (!Number.isInteger(helperMs) || /127\.0\.0\.1|"(?:certificate|password|key|sas|payload)":/i.test(JSON.stringify(msg.fields))) {
       return finish('组网诊断格式或脱敏异常');
     }
+    if (stage === 'identity') {
+      const expected = process.platform === 'darwin' ? 'interpreter' : 'auto';
+      if (msg.fields.wasmRuntime !== expected) return finish(i + ' EasyTier 运行模式不符，预期 ' + expected);
+      log(i, 'EasyTier WebAssembly', expected);
+    }
     stages[i].add(stage);
     if (stage === 'failed') return finish(i + ' 建链失败 ' + msg.fields.previous + ' / ' + msg.fields.failure);
   } else if (msg.kind === 'signal') {
@@ -73,7 +78,7 @@ function event(i, kind, buf) {
       for (const j of [0, 1]) send(j, { op: 'confirm', accept: true });
     }
   } else if (msg.kind === 'state' && msg.state === 'open') {
-    for (const stage of ['ice-result', 'endpoint-engine', 'virtual-tcp', 'tls', 'confirm', 'ready']) {
+    for (const stage of ['identity', 'ice-result', 'endpoint-engine', 'virtual-tcp', 'tls', 'confirm', 'ready']) {
       if (!stages[i].has(stage)) return finish(i + ' 缺少建链诊断 ' + stage);
     }
     opened[i] = true;

@@ -104,12 +104,13 @@ jobs:
         run: |
           CGO_ENABLED=1 python apps/desktop/mesh/build.py test -race -timeout=240s \
             ./... github.com/easytier/easytier/easytier-go/internal/reactor
-      - name: 使用 macOS 加固运行时验证临时发现节点和辅助直连
+      - name: 在无 JIT 授权的 macOS 加固运行时验证临时发现节点和辅助直连
         if: runner.os == 'macOS'
         run: |
           probe="$RUNNER_TEMP/signed-mesh.test"
           CGO_ENABLED=0 python apps/desktop/mesh/build.py test -c -o "$probe" .
-          codesign --force --sign - --options runtime --entitlements apps/desktop/src-tauri/Entitlements.plist "$probe"
+          # Test EasyTier without the JIT entitlement needed by the bundled Node runtime.
+          codesign --force --sign - --options runtime "$probe"
           codesign --verify --strict "$probe"
           "$probe" -test.run '^TestAssistedEasyTier$' -test.v -test.timeout 90s
       - name: 同步发布版本
