@@ -28,7 +28,7 @@ permissions:
 jobs:
   desktop:
     env:
-      SENDSHUTTLE_COMMIT: 9413548faa23b157084c2a33eb9571e8368f2d03
+      SENDSHUTTLE_COMMIT: 5458888a5c93e1ede0083d07c684ea2143e4ba3a
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
@@ -243,6 +243,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: 取回 rc.15 回环测试脚本
+        if: ${{ !cancelled() }}
         uses: actions/checkout@v4
         with:
           ref: 2800b41bb281cb5944af4b1b47da3cfda52b3eb3
@@ -250,12 +251,14 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts
       - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: sendshuttle-native-macos-arm64
           github-token: ${{ github.token }}
           run-id: 52244313057
           path: comparison
       - name: 比较同一台机器上的 rc.15 原始签名安装包
+        if: ${{ !cancelled() }}
         run: |
           dmg=../comparison/SendShuttle-Native_1.2.0-rc.15_aarch64.dmg
           echo "50435a186b0feb7db8d48a84f2ae2f1434bb568a73a23118ee0cc8bdc16d5c76  $dmg" | shasum -a 256 -c -
