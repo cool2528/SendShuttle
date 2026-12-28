@@ -12,6 +12,7 @@ const start = performance.now();
 const log = (...args) => console.log(Math.round(performance.now() - start) + ' ms', ...args);
 const peers = [];
 const codes = [], opened = [], verified = [];
+const stages = [new Set(), new Set()];
 let finished = false;
 const deadline = setTimeout(() => finish('本机握手超时'), 30_000);
 
@@ -49,7 +50,14 @@ function event(i, kind, buf) {
   }
   if (kind !== 0) return finish('意外的 IPC 类型');
   const msg = JSON.parse(buf);
-  if (msg.kind === 'signal') {
+  if (msg.kind === 'diagnostic') {
+    const { stage, helperMs } = msg.fields;
+    if (!Number.isInteger(helperMs) || /127\.0\.0\.1|"(?:certificate|password|key|sas|payload)":/i.test(JSON.stringify(msg.fields))) {
+      return finish('组网诊断格式或脱敏异常');
+    }
+    stages[i].add(stage);
+    if (stage === 'failed') return finish(i + ' 建链失败 ' + msg.fields.previous + ' / ' + msg.fields.failure);
+  } else if (msg.kind === 'signal') {
     const hello = msg.data.hello;
     if (msg.data.kind !== 'mesh' || !hello?.ice?.candidates?.length ||
         hello.ice.candidates.some(c => c.split(' ')[4] !== '127.0.0.1' || !c.includes(' typ host'))) {
@@ -65,6 +73,9 @@ function event(i, kind, buf) {
       for (const j of [0, 1]) send(j, { op: 'confirm', accept: true });
     }
   } else if (msg.kind === 'state' && msg.state === 'open') {
+    for (const stage of ['ice-result', 'endpoint-engine', 'virtual-tcp', 'tls', 'confirm', 'ready']) {
+      if (!stages[i].has(stage)) return finish(i + ' 缺少建链诊断 ' + stage);
+    }
     opened[i] = true;
     if (opened[0] && opened[1]) for (const j of [0, 1]) send(j, payloads[j], 2);
   } else if (msg.kind === 'error') {
@@ -96,5 +107,5 @@ for (const i of [0, 1]) {
   });
 }
 for (const i of [0, 1]) send(i, {
-  op: 'open', engine: 'easytier', server: i === 0, options: { bind: '127.0.0.1', stun: [], ports: [0, 0] },
+  op: 'open', engine: 'easytier', diagnostics: true, server: i === 0, options: { bind: '127.0.0.1', stun: [], ports: [0, 0] },
 });
