@@ -49,6 +49,8 @@ def stage_mesh(host, suffix, test):
         "https://github.com/EasyTier/EasyTier/tree/469614084533781d4352668042a31594718f604a\n"
         "SendShuttle modifies the Go SDK reactor (udp.go and listener.go) to synchronize\n"
         "readiness checks. See apps/desktop/mesh/build.py, 2026-12-25.\n"
+        "For macOS, SendShuttle also modifies internal/engine/compile.go to select the\n"
+        "wazero interpreter. See apps/desktop/mesh/build.py, 2026-12-28.\n"
         "The exact Go dependencies and checksums are in go.mod and go.sum.",
         "Go\n" + (toolchain / "LICENSE").read_text(encoding="utf-8"),
         (ROOT / "LICENSE").read_text(encoding="utf-8"),

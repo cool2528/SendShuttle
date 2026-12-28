@@ -33,6 +33,9 @@ var validSession = regexp.MustCompile("^[a-z0-9]{16}$")
 var errProtocol = errors.New("invalid frame")
 var errQueueFull = errors.New("mesh queue full")
 
+// build.py sets this when it selects the interpreter in the EasyTier SDK.
+var wasmRuntime = "auto"
+
 type frame struct {
 	kind byte
 	data []byte
@@ -160,7 +163,11 @@ func (p *peer) connect(ctx context.Context, open command, t *tailnet, me *identi
 }
 
 func (p *peer) run(ctx context.Context, open command, t *tailnet) error {
-	p.trace.record("identity", map[string]any{"server": open.Server, "assist": open.Assist})
+	fields := map[string]any{"server": open.Server, "assist": open.Assist}
+	if open.Engine == "easytier" || open.Engine == "akkio" {
+		fields["wasmRuntime"] = wasmRuntime
+	}
+	p.trace.record("identity", fields)
 	me, err := newIdentity()
 	if err != nil {
 		return err
