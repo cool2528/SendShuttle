@@ -169,7 +169,8 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 	p.trace.record("ice-local", local.fields())
 	servers := assistServers(ctx, open, local)
 	p.trace.record("stun-ready", map[string]any{"stunEndpoints": len(servers)})
-	other, err := exchange(hello{Key: me.key.PublicKey().Bytes(), ICE: info, Assist: len(servers) > 0})
+	assist := len(servers) > 0
+	other, err := exchange(hello{Key: me.key.PublicKey().Bytes(), ICE: info, Assist: assist, Warmup: assist})
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +189,7 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 	}
 	fields := remote.fields()
 	fields["peerAssist"] = other.Assist
+	fields["peerWarmup"] = other.Warmup
 	fields["eligible"] = sockets != nil
 	// Both lists are complete (no trickle ICE). No UDP pair can be formed
 	// if one endpoint only has IPv4 and the other only has IPv6.
@@ -198,12 +200,13 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 	}
 	check := ctx
 	startup := engineStartup{trace: p.trace}
+	var ready <-chan preparedEngine
 	if sockets != nil {
-		// Both paths require this engine. Load the local module during
-		// the four-second ICE window without starting a second network.
-		warm, stop := context.WithCancel(ctx)
-		defer stop()
-		startup.prepare(warm)
+		// Older peers only start loading after agreePath. In mixed pairs
+		// both sides keep that order to avoid a one-sided early handshake.
+		if other.Warmup {
+			ready = prepareEngine(ctx, p.trace)
+		}
 		var cancel context.CancelFunc
 		check, cancel = context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
@@ -229,6 +232,12 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 	}
 	name := "ss-" + p.id
 	if sockets != nil {
+		if ready != nil {
+			if e := startup.wait(ctx, ready); e != nil {
+				return nil, e
+			}
+			defer startup.release()
+		}
 		p.trace.enter("agree-path")
 		control := p.roomStream(p.trace)
 		defer control.Close()

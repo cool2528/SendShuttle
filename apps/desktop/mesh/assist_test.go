@@ -153,8 +153,10 @@ func TestAssistedEasyTier(t *testing.T) {
 				return nil
 			}}
 			startup := engineStartup{trace: trace}
-			startup.prepare(ctx)
-			r.conn, r.err = assistedLink(ctx, room, r.server, "ss-test", "pair-secret", sockets, startup)
+			if r.err = startup.wait(ctx, prepareEngine(ctx, trace)); r.err == nil {
+				defer startup.release()
+				r.conn, r.err = assistedLink(ctx, room, r.server, "ss-test", "pair-secret", sockets, startup)
+			}
 			ch <- r
 		}()
 	}

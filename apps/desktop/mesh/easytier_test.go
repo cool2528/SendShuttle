@@ -48,7 +48,11 @@ func TestRestrictedEasyTier(t *testing.T) {
 				return
 			}
 			startup := engineStartup{}
-			startup.prepare(ctx)
+			if err := startup.wait(ctx, prepareEngine(ctx, nil)); err != nil {
+				results <- attempt{nil, err}
+				return
+			}
+			defer startup.release()
 			conn, err := easyTier(ctx, c, server, "ss-test", "test-only-secret", startup)
 			results <- attempt{conn, err}
 		}()

@@ -148,8 +148,8 @@ func easyConfig(server bool, name, secret string) *et.InstanceConfigBuilder {
 }
 
 type engineStartup struct {
-	trace *setupTrace
-	ready <-chan preparedEngine
+	trace    *setupTrace
+	prepared *preparedEngine
 }
 
 type preparedEngine struct {
@@ -167,10 +167,9 @@ func newEngine(ctx context.Context, factory platform.SocketFactory) (*et.Host, e
 	return et.New(ctx, et.Options{Platform: platform.Services{Sockets: factory}})
 }
 
-func (s *engineStartup) prepare(ctx context.Context) {
-	s.trace.enter("endpoint-warmup")
+func prepareEngine(ctx context.Context, trace *setupTrace) <-chan preparedEngine {
+	trace.enter("endpoint-warmup")
 	ready := make(chan preparedEngine)
-	s.ready = ready
 	go func() {
 		start := time.Now()
 		sockets := &endpointSockets{&directSockets{}}
@@ -185,20 +184,37 @@ func (s *engineStartup) prepare(ctx context.Context) {
 			}
 		}
 	}()
+	return ready
+}
+
+// Rendezvous only after local startup. Otherwise a fast client can start
+// the one-shot discovery handshake while the other core is still loading.
+func (s *engineStartup) wait(ctx context.Context, ready <-chan preparedEngine) error {
+	s.trace.enter("endpoint-wait")
+	select {
+	case r := <-ready:
+		s.trace.record("endpoint-warmed", map[string]any{"engineMs": r.elapsed.Milliseconds(), "loaded": r.err == nil})
+		s.prepared = &r
+		return r.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s engineStartup) release() {
+	if s.prepared.host != nil {
+		s.prepared.host.Close(context.Background())
+	}
 }
 
 func (s engineStartup) engine(ctx context.Context, factory platform.SocketFactory) (*et.Host, error) {
-	if s.ready == nil {
+	if s.prepared == nil {
 		return newEngine(ctx, factory)
 	}
-	select {
-	case r := <-s.ready:
-		s.trace.record("endpoint-warmed", map[string]any{"engineMs": r.elapsed.Milliseconds(), "loaded": r.err == nil})
-		r.sockets.SocketFactory = factory
-		return r.host, r.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	s.prepared.sockets.SocketFactory = factory
+	host := s.prepared.host
+	s.prepared.host = nil // startInstance takes ownership, even on failure.
+	return host, nil
 }
 
 func (s engineStartup) startInstance(ctx context.Context, factory platform.SocketFactory, b *et.InstanceConfigBuilder, role string) (*et.Host, *et.Instance, error) {

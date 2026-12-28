@@ -28,6 +28,7 @@ type hello struct {
 	Key         []byte   `json:"key,omitempty"`
 	ICE         *iceInfo `json:"ice,omitempty"`
 	Assist      bool     `json:"assist,omitempty"`
+	Warmup      bool     `json:"warmup,omitempty"`
 	Node        string   `json:"node,omitempty"`
 }
 
