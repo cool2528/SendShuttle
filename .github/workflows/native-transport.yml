@@ -1,4 +1,4 @@
-name: NativeP2P 桌面试验包
+name: macOS 27 Apple 芯片组网验证
 
 on:
   workflow_call:
@@ -15,22 +15,27 @@ on:
         description: '包含 WebRTC SDK 的 cool2528/native-p2p 完整提交 SHA'
         required: true
         type: string
+      app_version:
+        description: '试用版版本号'
+        required: true
+        type: string
+        default: '1.2.0-rc.16'
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   desktop:
+    env:
+      SENDSHUTTLE_COMMIT: 9413548faa23b157084c2a33eb9571e8368f2d03
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2022, platform: windows-x64, bundle: 'nsis/SendShuttle Native_*.exe' }
-          - { os: macos-15, platform: macos-arm64, bundle: 'dmg/SendShuttle Native_*.dmg' }
-          - { os: macos-15-intel, platform: macos-x64, bundle: 'dmg/SendShuttle Native_*.dmg' }
-          - { os: ubuntu-24.04, platform: linux-x64, bundle: 'deb/SendShuttle Native_*.deb' }
+          - { os: xcode-27, platform: macos-arm64, bundle: 'dmg/SendShuttle Native_*.dmg' }
     defaults:
       run:
         shell: bash
@@ -38,8 +43,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.SENDSHUTTLE_COMMIT }}
           path: SendShuttle
           persist-credentials: false
+      - name: 核对系统和应用源码
+        run: |
+          sw_vers
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$SENDSHUTTLE_COMMIT"
+          echo "Verified $SENDSHUTTLE_COMMIT"
       - name: 校验原生源码版本
         env:
           NATIVE_COMMIT: ${{ inputs.native_commit }}
@@ -92,7 +104,7 @@ jobs:
           NATIVE_COMMIT: ${{ inputs.native_commit }}
         run: |
           test "$(git -C ../native-p2p rev-parse HEAD)" = "$NATIVE_COMMIT"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$SENDSHUTTLE_COMMIT"
           npm ci
           npm run typecheck
           node --import tsx --test scripts/rtc.test.mjs
@@ -230,3 +242,47 @@ jobs:
           path: SendShuttle/release/preview/
           if-no-files-found: error
           retention-days: 7
+      - name: 取回 rc.15 回环测试脚本
+        uses: actions/checkout@v4
+        with:
+          ref: 2800b41bb281cb5944af4b1b47da3cfda52b3eb3
+          path: previous
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: sendshuttle-native-macos-arm64
+          github-token: ${{ github.token }}
+          run-id: 52244313057
+          path: comparison
+      - name: 比较同一台机器上的 rc.15 原始签名安装包
+        run: |
+          dmg=../comparison/SendShuttle-Native_1.2.0-rc.15_aarch64.dmg
+          echo "50435a186b0feb7db8d48a84f2ae2f1434bb568a73a23118ee0cc8bdc16d5c76  $dmg" | shasum -a 256 -c -
+          dest="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$dest" "$dmg"
+          trap 'hdiutil detach "$dest" || { sleep 2; hdiutil detach "$dest"; }' EXIT
+          app="$dest/SendShuttle Native.app"
+          bin="$app/Contents/MacOS"
+          codesign --verify --deep --strict "$app"
+          if "$bin/lumen-native-node" ../previous/scripts/mesh-package-smoke.mjs > "$RUNNER_TEMP/control.log" 2>&1; then
+            cat "$RUNNER_TEMP/control.log"
+            echo "rc.15 control passed on this host" >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat "$RUNNER_TEMP/control.log"
+            grep -q 'SIGKILL' "$RUNNER_TEMP/control.log"
+            echo "rc.15 control exited with SIGKILL" >> "$GITHUB_STEP_SUMMARY"
+            python3 - <<'PY'
+          import time, pathlib, json
+          folder = pathlib.Path.home()/'Library/Logs/DiagnosticReports'
+          for i in range(10):
+              files = list(folder.glob('sendshuttle-mesh*.ips'))
+              if files:
+                  for f in files:
+                      data = json.loads(f.read_text().split('\n',1)[1])
+                      reason = data.get('termination', {})
+                      print('rc.15', data.get('exception',{}).get('type'), reason.get('namespace'), reason.get('code'), reason.get('indicator'))
+                  break
+              time.sleep(1)
+          PY
+          fi
