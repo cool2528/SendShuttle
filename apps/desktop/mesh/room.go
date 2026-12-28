@@ -9,7 +9,7 @@ const tunnelChunk = 20 * 1024
 // The host owns the room and supplies an ordered, peer-scoped WebSocket.
 // A room relay carries TLS. A direct connection uses a separate prefix and
 // closes this stream after discovery, before opening its file port.
-func (p *peer) roomStream() net.Conn {
+func (p *peer) roomStream(trace *setupTrace) net.Conn {
 	local, wire := net.Pipe()
 	done := make(chan struct{})
 	go func() {
@@ -25,6 +25,9 @@ func (p *peer) roomStream() net.Conn {
 			if p.event(map[string]any{"kind": "signal", "data": data}) != nil {
 				return
 			}
+			if trace != nil {
+				trace.controlTx.Add(1)
+			}
 		}
 	}()
 	go func() {
@@ -34,6 +37,9 @@ func (p *peer) roomStream() net.Conn {
 			case <-done:
 				return
 			case data := <-p.tunnel:
+				if trace != nil {
+					trace.controlRx.Add(1)
+				}
 				if _, err := wire.Write(data); err != nil {
 					return
 				}

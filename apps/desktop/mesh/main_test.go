@@ -43,6 +43,7 @@ func (h testHost) send(cmd command) {
 type event struct {
 	Kind, State, SAS, Reason string
 	Data                     struct{ Hello hello }
+	Fields                   map[string]any
 }
 
 func (h testHost) event(kind string) event {
@@ -60,6 +61,26 @@ func (h testHost) event(kind string) event {
 	}
 	return e
 }
+func TestLocalSetupDiagnostics(t *testing.T) {
+	h := host(t, nil)
+	h.send(command{Op: "open", Engine: "easytier", Server: true, Diagnostics: true, ICE: iceOptions{Bind: "127.0.0.1"}})
+	for _, stage := range []string{"identity", "ice-gather", "ice-local", "stun-ready", "exchange"} {
+		fields := h.event("diagnostic").Fields
+		raw, err := json.Marshal(fields)
+		if err != nil || fields["stage"] != stage || fields["helperMs"] == nil ||
+			bytes.Contains(raw, []byte("127.0.0.1")) || bytes.Contains(raw, []byte("password")) {
+			t.Fatalf("unexpected %s diagnostic: %v", stage, fields)
+		}
+	}
+	h.event("signal")
+	h.send(command{Op: "signal", Hello: hello{}})
+	fields := h.event("diagnostic").Fields
+	if fields["stage"] != "failed" || fields["failure"] != "authentication" ||
+		fields["previous"] != "exchange" || h.event("error").Reason != "authentication" {
+		t.Fatalf("lost authentication failure: %v", fields)
+	}
+}
+
 func checkTransport(t *testing.T, route string, a, b testHost, deny bool) {
 	t.Helper()
 	a.send(command{Op: "open", Engine: route, Server: true, ICE: iceOptions{Bind: "127.0.0.1"}})

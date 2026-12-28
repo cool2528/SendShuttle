@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -127,8 +128,11 @@ func TestAssistedEasyTier(t *testing.T) {
 	ips := [2]netip.Addr{netip.MustParseAddr("192.0.2.11"), netip.MustParseAddr("192.0.2.12")}
 	servers := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.101:3478"), netip.MustParseAddrPort("192.0.2.102:3478"), netip.MustParseAddrPort("192.0.2.103:3478")}
 	type result struct {
-		conn net.Conn
-		err  error
+		conn   net.Conn
+		err    error
+		server bool
+		stages []string
+		direct map[string]any
 	}
 	ch := make(chan result, 2)
 	a, b := net.Pipe()
@@ -138,8 +142,18 @@ func TestAssistedEasyTier(t *testing.T) {
 		go func() {
 			udp := &natHost{network: network, public: ips[i]}
 			sockets := &punchSockets{udp: udp, peer: ips[1-i], stun: servers}
-			c, err := assistedLink(ctx, room, i == 0, "ss-test", "pair-secret", sockets)
-			ch <- result{c, err}
+			r := result{server: i == 0}
+			trace := &setupTrace{start: time.Now(), emit: func(v any) error {
+				fields := v.(map[string]any)["fields"].(map[string]any)
+				stage := fields["stage"].(string)
+				r.stages = append(r.stages, stage)
+				if stage == "direct" {
+					r.direct = fields
+				}
+				return nil
+			}}
+			r.conn, r.err = assistedLink(ctx, room, r.server, "ss-test", "pair-secret", sockets, trace)
+			ch <- r
 		}()
 	}
 	var pair []net.Conn
@@ -149,6 +163,16 @@ func TestAssistedEasyTier(t *testing.T) {
 			t.Fatal(r.err)
 		}
 		defer r.conn.Close()
+		if slices.Contains(r.stages, "discovery-engine") != r.server ||
+			!slices.Contains(r.stages, "endpoint-start") ||
+			!slices.Contains(r.stages, "virtual-tcp") || r.direct == nil {
+			t.Fatalf("incomplete discovery stages: %v", r.stages)
+		}
+		for _, name := range []string{"stunTx", "stunRx", "peerTx", "peerRx"} {
+			if r.direct[name].(uint32) == 0 || r.direct[name+"FirstMs"].(int64) > r.direct["helperMs"].(int64) {
+				t.Fatalf("missing %s evidence: %v", name, r.direct)
+			}
+		}
 		pair = append(pair, r.conn)
 	}
 	// A route through the discovery node must never be reported as direct.
@@ -227,8 +251,8 @@ func TestPunchSocketRestrictions(t *testing.T) {
 func TestAssistRequiresPublicMapping(t *testing.T) {
 	ctx := t.Context()
 	open := command{Assist: true, ICE: iceOptions{STUN: []string{"1.1.1.1:3478"}}}
-	candidate := func(addr, kind string) *iceInfo {
-		return &iceInfo{Candidates: []string{"1 1 udp 1234 " + addr + " 48550 typ " + kind}}
+	candidate := func(addr, kind string) candidateSet {
+		return inspectCandidates(&iceInfo{Candidates: []string{"1 1 udp 1234 " + addr + " 48550 typ " + kind}})
 	}
 	for _, addr := range []string{"::1", "10.0.0.1", "100.66.0.2", "198.18.0.1", "192.0.2.1", "240.0.0.1"} {
 		if len(assistServers(ctx, open, candidate(addr, "srflx"))) != 0 {
@@ -245,5 +269,43 @@ func TestAssistRequiresPublicMapping(t *testing.T) {
 	open.ICE.Ports = [2]uint16{48500, 48500}
 	if len(assistServers(ctx, open, public)) != 0 {
 		t.Fatal("fixed port must retain normal ICE")
+	}
+}
+
+func TestIndependentSTUNResolution(t *testing.T) {
+	backup := make(chan struct{})
+	servers := []string{"slow.test:3478", "backup.test:3478", "repeat.test:3478"}
+	lookup := func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		if network != "ip4" {
+			return nil, errProtocol
+		}
+		switch host {
+		case "slow.test":
+			select {
+			case <-backup:
+				return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("8.8.8.8")}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		case "backup.test":
+			close(backup)
+		}
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	}
+	got := stunEndpoints(t.Context(), servers, lookup)
+	want := []netip.AddrPort{netip.MustParseAddrPort("8.8.8.8:3478"), netip.MustParseAddrPort("1.1.1.1:3478")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("resolved %v, want %v", got, want)
+	}
+}
+
+func TestCompleteICEFamilies(t *testing.T) {
+	v4 := "1 1 udp 1234 10.0.1.1 48550 typ host"
+	v6 := "2 1 udp 1234 2001:db8::1 48550 typ host"
+	a := inspectCandidates(&iceInfo{Candidates: []string{v4}})
+	b := inspectCandidates(&iceInfo{Candidates: []string{v6}})
+	both := inspectCandidates(&iceInfo{Candidates: []string{v4, v6}})
+	if a.overlaps(b) || !both.overlaps(a) || !both.overlaps(b) {
+		t.Fatal("incorrect UDP family matching")
 	}
 }

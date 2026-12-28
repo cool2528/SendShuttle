@@ -30,6 +30,12 @@ type iceOptions struct {
 
 const maxCandidates = 48
 
+var (
+	errNoLocal     = errors.New("no local ICE address")
+	errNoFamily    = errors.New("no common ICE address family")
+	errInvalidPeer = errors.New("invalid ICE peer")
+)
+
 func gather(ctx context.Context, cfg iceOptions) (*ice.Agent, *iceInfo, error) {
 	urls := make([]*stun.URI, 0, len(cfg.STUN))
 	for _, host := range cfg.STUN {
@@ -108,30 +114,29 @@ func localICE(ctx context.Context, agent *ice.Agent) (*iceInfo, error) {
 		info.Candidates = append(info.Candidates, c.Marshal())
 	}
 	if len(info.Candidates) == 0 {
-		return nil, errors.New("no local ICE address")
+		return nil, errNoLocal
 	}
 	return info, nil
 }
 
 func addCandidates(agent *ice.Agent, other *iceInfo, loopback bool) error {
-	invalid := errors.New("invalid ICE peer")
 	if other == nil || len(other.Candidates) == 0 || len(other.Candidates) > maxCandidates ||
 		len(other.User) < 4 || len(other.User) > 256 || len(other.Password) < 22 || len(other.Password) > 256 {
-		return invalid
+		return errInvalidPeer
 	}
 	for _, line := range other.Candidates {
 		if len(line) > 512 || strings.ContainsAny(line, "\n\r\x00") {
-			return invalid
+			return errInvalidPeer
 		}
 		c, err := ice.UnmarshalCandidate(line)
 		if err != nil || (c.Type() != ice.CandidateTypeHost && c.Type() != ice.CandidateTypeServerReflexive) ||
 			(c.NetworkType() != ice.NetworkTypeUDP4 && c.NetworkType() != ice.NetworkTypeUDP6) ||
 			c.Port() < 1024 || c.Port() > 65535 || c.Component() != 1 {
-			return invalid
+			return errInvalidPeer
 		}
 		ip, err := netip.ParseAddr(c.Address())
 		if err != nil || ip.Zone() != "" || !(ip.IsGlobalUnicast() || (loopback && ip.IsLoopback())) {
-			return invalid
+			return errInvalidPeer
 		}
 		if err = agent.AddRemoteCandidate(c); err != nil {
 			return err
@@ -148,6 +153,7 @@ func nominate(ctx context.Context, a *ice.Agent, remote *iceInfo, server bool) (
 }
 
 func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, exchange func(hello) (hello, error)) (net.Conn, error) {
+	p.trace.record("ice-gather", map[string]any{"stunConfigured": len(open.ICE.STUN), "pinned": open.ICE.Bind != ""})
 	agent, info, err := gather(ctx, open.ICE)
 	if err != nil {
 		return nil, err
@@ -159,11 +165,15 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 			agent.Close()
 		}
 	}()
-	servers := assistServers(ctx, open, info)
+	local := inspectCandidates(info)
+	p.trace.record("ice-local", local.fields())
+	servers := assistServers(ctx, open, local)
+	p.trace.record("stun-ready", map[string]any{"stunEndpoints": len(servers)})
 	other, err := exchange(hello{Key: me.key.PublicKey().Bytes(), ICE: info, Assist: len(servers) > 0})
 	if err != nil {
 		return nil, err
 	}
+	p.trace.enter("ice-validate")
 	secret, err := me.networkSecret(p.id, other.Key)
 	if err != nil {
 		return nil, err
@@ -172,8 +182,19 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 		return nil, err
 	}
 	var sockets *punchSockets
-	if remoteIP, ok := reflexive4(other.ICE); ok && other.Assist && len(servers) > 0 {
-		sockets = &punchSockets{udp: netstd.SocketFactory{}, peer: remoteIP, stun: servers, ports: open.ICE.Ports}
+	remote := inspectCandidates(other.ICE)
+	if remote.public4.IsValid() && other.Assist && len(servers) > 0 {
+		sockets = &punchSockets{udp: netstd.SocketFactory{}, peer: remote.public4, stun: servers, ports: open.ICE.Ports}
+	}
+	fields := remote.fields()
+	fields["peerAssist"] = other.Assist
+	fields["eligible"] = sockets != nil
+	p.trace.record("ice-check", fields)
+	// Both lists are complete (no trickle ICE). No UDP pair can be formed
+	// if one endpoint only has IPv4 and the other only has IPv6.
+	if !local.overlaps(remote) {
+		p.trace.record("ice-result", map[string]any{"pairs": 0, "nominated": false, "iceResult": "no-common-family"})
+		return nil, errNoFamily
 	}
 	check := ctx
 	if sockets != nil {
@@ -182,9 +203,27 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 		defer cancel()
 	}
 	conn, err := nominate(check, agent, other.ICE, open.Server)
+	if errors.Is(err, ice.ErrCanceledByCaller) && check.Err() != nil {
+		err = check.Err()
+	}
+	if p.trace != nil {
+		pairs := agent.GetCandidatePairsStats()
+		var checks, requests, responses uint64
+		for _, pair := range pairs {
+			checks += pair.RequestsSent
+			requests += pair.RequestsReceived
+			responses += pair.ResponsesReceived
+		}
+		fields := map[string]any{"pairs": len(pairs), "checks": checks, "requests": requests, "responses": responses, "nominated": err == nil}
+		if err != nil {
+			fields["iceResult"] = failureCategory(err)
+		}
+		p.trace.record("ice-result", fields)
+	}
 	name := "ss-" + p.id
 	if sockets != nil {
-		control := p.roomStream()
+		p.trace.enter("agree-path")
+		control := p.roomStream(p.trace)
 		defer control.Close()
 		stop := context.AfterFunc(ctx, func() { control.Close() })
 		defer stop()
@@ -200,28 +239,69 @@ func (p *peer) connectEasyTier(ctx context.Context, open command, me *identity, 
 			if e = p.path("assisting"); e != nil {
 				return nil, e
 			}
-			return assistedLink(ctx, control, open.Server, name, secret, sockets)
+			return assistedLink(ctx, control, open.Server, name, secret, sockets, p.trace)
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	wire, err := easyTier(ctx, conn, open.Server, name, secret)
+	wire, err := easyTier(ctx, conn, open.Server, name, secret, p.trace)
 	if err == nil {
 		agent = nil
 	}
 	return wire, err
 }
 
-func assistServers(ctx context.Context, open command, info *iceInfo) []netip.AddrPort {
+type candidateSet struct {
+	v4, v6, srflx4, srflx6 int
+	public4                netip.Addr
+}
+
+func (s candidateSet) overlaps(other candidateSet) bool {
+	return s.v4 > 0 && other.v4 > 0 || s.v6 > 0 && other.v6 > 0
+}
+
+func (s candidateSet) fields() map[string]any {
+	return map[string]any{"candidates": s.v4 + s.v6, "v4": s.v4, "v6": s.v6, "srflx4": s.srflx4, "srflx6": s.srflx6, "hasPublic4": s.public4.IsValid()}
+}
+
+// The peer's list has passed addCandidates. Keep the public IP for the
+// socket policy only. Export address-family and reflexive totals.
+func inspectCandidates(info *iceInfo) candidateSet {
+	var s candidateSet
+	for _, line := range info.Candidates {
+		c, err := ice.UnmarshalCandidate(line)
+		if err != nil {
+			continue
+		}
+		switch c.NetworkType() {
+		case ice.NetworkTypeUDP4:
+			s.v4++
+			if c.Type() == ice.CandidateTypeServerReflexive {
+				s.srflx4++
+				if ip, err := netip.ParseAddr(c.Address()); err == nil && !s.public4.IsValid() && public4(ip) {
+					s.public4 = ip
+				}
+			}
+		case ice.NetworkTypeUDP6:
+			s.v6++
+			if c.Type() == ice.CandidateTypeServerReflexive {
+				s.srflx6++
+			}
+		}
+	}
+	return s
+}
+
+func assistServers(ctx context.Context, open command, local candidateSet) []netip.AddrPort {
 	// Keep the full ICE window when the user pins an interface or a range
 	// too small to hold the listener and EasyTier's concurrent UDP probes.
 	lo, hi := open.ICE.Ports[0], open.ICE.Ports[1]
 	if !open.Assist || open.ICE.Bind != "" || (lo != 0 && int(hi)-int(lo)+1 < 8) {
 		return nil
 	}
-	if _, ok := reflexive4(info); !ok {
+	if !local.public4.IsValid() {
 		return nil
 	}
-	return stunEndpoints(ctx, open.ICE.STUN)
+	return stunEndpoints(ctx, open.ICE.STUN, net.DefaultResolver.LookupNetIP)
 }

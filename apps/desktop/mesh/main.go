@@ -31,6 +31,7 @@ const (
 
 var validSession = regexp.MustCompile("^[a-z0-9]{16}$")
 var errProtocol = errors.New("invalid frame")
+var errQueueFull = errors.New("mesh queue full")
 
 type frame struct {
 	kind byte
@@ -73,14 +74,15 @@ func writeFrame(w io.Writer, id string, f frame) error {
 }
 
 type command struct {
-	Op      string     `json:"op"`
-	Engine  string     `json:"engine"`
-	Assist  bool       `json:"assist,omitempty"`
-	Server  bool       `json:"server"`
-	ICE     iceOptions `json:"options"`
-	Hello   hello      `json:"hello"`
-	Accept  bool       `json:"accept"`
-	Payload string     `json:"payload,omitempty"`
+	Op          string     `json:"op"`
+	Engine      string     `json:"engine"`
+	Assist      bool       `json:"assist,omitempty"`
+	Diagnostics bool       `json:"diagnostics,omitempty"`
+	Server      bool       `json:"server"`
+	ICE         iceOptions `json:"options"`
+	Hello       hello      `json:"hello"`
+	Accept      bool       `json:"accept"`
+	Payload     string     `json:"payload,omitempty"`
 }
 type output struct {
 	mu sync.Mutex
@@ -93,7 +95,8 @@ type peer struct {
 	decision chan bool
 	queue    chan frame
 	tunnel   chan []byte
-	stop     context.CancelFunc
+	stop     context.CancelCauseFunc
+	trace    *setupTrace
 }
 
 func (p *peer) send(f frame) error {
@@ -115,6 +118,7 @@ func (p *peer) path(stage string) error {
 
 func (p *peer) connect(ctx context.Context, open command, t *tailnet, me *identity, remote *hello) (net.Conn, error) {
 	exchange := func(local hello) (hello, error) {
+		p.trace.enter("exchange")
 		local.Certificate = me.cert.Certificate[0]
 		if err := p.event(map[string]any{"kind": "signal", "data": map[string]any{"kind": "mesh", "hello": local}}); err != nil {
 			return hello{}, err
@@ -136,7 +140,7 @@ func (p *peer) connect(ctx context.Context, open command, t *tailnet, me *identi
 		if _, err := exchange(hello{}); err != nil {
 			return nil, err
 		}
-		return p.roomStream(), nil
+		return p.roomStream(nil), nil
 	}
 	if open.Engine == "akkio" {
 		other, err := exchange(hello{Key: me.key.PublicKey().Bytes()})
@@ -147,7 +151,7 @@ func (p *peer) connect(ctx context.Context, open command, t *tailnet, me *identi
 		if err != nil {
 			return nil, err
 		}
-		return viaGateway(ctx, open.Server, "ss-"+p.id, secret, dialAkkio)
+		return viaGateway(ctx, open.Server, "ss-"+p.id, secret, dialAkkio, p.trace)
 	}
 	if open.Engine != "easytier" {
 		return nil, errProtocol
@@ -156,6 +160,7 @@ func (p *peer) connect(ctx context.Context, open command, t *tailnet, me *identi
 }
 
 func (p *peer) run(ctx context.Context, open command, t *tailnet) error {
+	p.trace.record("identity", map[string]any{"server": open.Server, "assist": open.Assist})
 	me, err := newIdentity()
 	if err != nil {
 		return err
@@ -174,23 +179,26 @@ func (p *peer) run(ctx context.Context, open command, t *tailnet) error {
 	defer wire.Close()
 	interrupt := context.AfterFunc(ctx, func() { wire.Close() })
 	defer interrupt()
+	p.trace.enter("tls")
 	secure, sas, err := me.secure(setup, wire, p.id, open.Server, remote.Certificate)
 	if err != nil {
 		return err
 	}
+	p.trace.enter("confirm")
 	if err := p.event(map[string]string{"kind": "pair", "sas": sas}); err != nil {
 		return err
 	}
 	if err := confirmPair(ctx, secure, p.decision); err != nil {
 		return err
 	}
+	p.trace.enter("ready")
 	if err := p.event(map[string]string{"kind": "state", "state": "open"}); err != nil {
 		return err
 	}
 
 	// Reads and writes must progress independently for bidirectional sends.
 	go func() {
-		defer p.stop()
+		defer p.stop(nil)
 		for {
 			_, f, err := readFrame(secure, false)
 			if err != nil || p.send(f) != nil {
@@ -231,7 +239,7 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, t *tailnet) error {
 				select {
 				case p.queue <- f:
 				default:
-					p.stop()
+					p.stop(errQueueFull)
 				}
 			}
 			continue
@@ -245,13 +253,16 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, t *tailnet) error {
 			if p != nil || len(peers) >= maxPeers {
 				return errProtocol
 			}
-			child, stop := context.WithCancel(ctx)
+			child, stop := context.WithCancelCause(ctx)
 			// At most 4 MiB of unacknowledged data (256 chunks), plus
 			// the file protocol's bounded queue of 64 control messages.
 			p = &peer{
 				id: id, out: output, stop: stop,
 				signal: make(chan hello, 1), decision: make(chan bool, 1),
 				queue: make(chan frame, 256+64),
+			}
+			if cmd.Diagnostics {
+				p.trace = &setupTrace{emit: p.event, start: time.Now()}
 			}
 			if cmd.Engine == "room" {
 				p.tunnel = make(chan []byte, 512)
@@ -260,8 +271,13 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, t *tailnet) error {
 			}
 			peers[id] = p
 			workers.Go(func() {
-				defer stop()
+				defer stop(nil)
 				err := p.run(child, cmd, t)
+				if cause := context.Cause(child); cause != nil {
+					p.trace.failed(cause)
+				} else {
+					p.trace.failed(err)
+				}
 				reason := "closed"
 				if errors.Is(err, errAuth) {
 					reason = "authentication"
@@ -273,20 +289,20 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, t *tailnet) error {
 				select {
 				case p.signal <- cmd.Hello:
 				default:
-					p.stop()
+					p.stop(errQueueFull)
 				}
 			}
 		case "tunnel":
 			if p != nil && p.tunnel != nil {
 				data, err := base64.StdEncoding.DecodeString(cmd.Payload)
 				if err != nil || len(data) == 0 || len(data) > tunnelChunk {
-					p.stop()
+					p.stop(errProtocol)
 					continue
 				}
 				select {
 				case p.tunnel <- data:
 				default:
-					p.stop()
+					p.stop(errQueueFull)
 				}
 			}
 		case "confirm":
@@ -294,13 +310,13 @@ func serve(ctx context.Context, in io.Reader, out io.Writer, t *tailnet) error {
 				select {
 				case p.decision <- cmd.Accept:
 				default:
-					p.stop()
+					p.stop(errQueueFull)
 				}
 			}
 		case "close":
 			if p != nil {
 				delete(peers, id)
-				p.stop()
+				p.stop(nil)
 			}
 		default:
 			return errProtocol

@@ -77,7 +77,7 @@ type controlConn struct {
 func (c *controlConn) LocalAddr() net.Addr  { return c.local }
 func (c *controlConn) RemoteAddr() net.Addr { return c.remote }
 
-func discovery(ctx context.Context, control net.Conn, server bool, name, secret string) (net.Conn, func(), error) {
+func discovery(ctx context.Context, control net.Conn, server bool, name, secret string, trace *setupTrace) (net.Conn, func(), error) {
 	left := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 11010}
 	right := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 11011}
 	if !server {
@@ -90,7 +90,7 @@ func discovery(ctx context.Context, control net.Conn, server bool, name, secret 
 	b := et.NewInstanceConfigBuilder("aux-" + name).NetworkSecret(secret).SecureMode().
 		AddListeners("tcp://" + gatewayAlias).STUNServers().STUNServersV6().
 		P2P(et.P2PPolicy{Disable: true}).HolePunching(et.HolePunchingPolicy{})
-	host, _, err := startInstance(ctx, n, b)
+	host, _, err := startInstance(ctx, n, b, trace, "discovery")
 	if err != nil {
 		local.Close()
 		inside.Close()
@@ -106,7 +106,8 @@ func discovery(ctx context.Context, control net.Conn, server bool, name, secret 
 
 // A shared node can advertise a route with cost 2 even if UDP is blocked.
 // It must be disconnected before we bind or dial the private file port.
-func waitDirect(ctx context.Context, instance *et.Instance, target string) error {
+func waitDirect(ctx context.Context, instance *et.Instance, target string, trace *setupTrace) error {
+	trace.enter("route-check")
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -114,21 +115,40 @@ func waitDirect(ctx context.Context, instance *et.Instance, target string) error
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+			if trace != nil {
+				trace.routePolls++
+			}
 			routes, err := instance.ListRoute(ctx)
 			if err != nil {
 				return err
 			}
 			for _, r := range routes {
-				if r.GetHostname() == target && r.GetCost() == 1 && r.GetNextHopPeerId() == r.GetPeerId() {
+				if r.GetHostname() != target {
+					continue
+				}
+				if r.GetCost() == 1 && r.GetNextHopPeerId() == r.GetPeerId() {
+					trace.enter("direct")
 					return nil
 				}
+				if trace != nil && !trace.seenViaNode {
+					trace.seenViaNode = true
+					trace.record("route-check", map[string]any{"cost": r.GetCost()})
+				}
+			}
+			if trace != nil && (trace.routePolls == 5 || trace.routePolls == 25 || trace.routePolls == 50) {
+				trace.enter("route-check")
 			}
 		}
 	}
 }
 
-func assistedLink(ctx context.Context, control net.Conn, server bool, name, secret string, sockets *punchSockets) (net.Conn, error) {
-	local, stop, err := discovery(ctx, control, server, name, secret)
+func assistedLink(ctx context.Context, control net.Conn, server bool, name, secret string, sockets *punchSockets, trace *setupTrace) (net.Conn, error) {
+	if trace != nil {
+		trace.udp = &sockets.stats
+		sockets.stats.start = trace.start
+	}
+	trace.record("assist", map[string]any{"discoveryHost": server, "symmetricUDP": false})
+	local, stop, err := discovery(ctx, control, server, name, secret, trace)
 	if err != nil {
 		return nil, err
 	}
@@ -151,17 +171,18 @@ func assistedLink(ctx context.Context, control net.Conn, server bool, name, secr
 		AddPeers("tcp://" + gatewayAlias).
 		STUNServers(sockets.servers()...).P2P(et.P2PPolicy{Need: true}).
 		HolePunching(et.HolePunchingPolicy{UDP: true})
-	host, instance, err := startInstance(ctx, sockets, b)
+	host, instance, err := startInstance(ctx, sockets, b, trace, "endpoint")
 	if err != nil {
 		stop()
 		return nil, err
 	}
-	err = waitDirect(ctx, instance, other)
+	err = waitDirect(ctx, instance, other, trace)
 	sockets.discoveryDone.Store(true)
 	stop()
 	if err != nil {
 		host.Close(context.Background())
 		return nil, err
 	}
+	trace.enter("virtual-tcp")
 	return connectInstance(ctx, host, instance, server)
 }

@@ -88,7 +88,7 @@ func (s *easyStream) Close() error {
 
 // A new pair gets its own EasyTier network. Only one TCP port is exposed,
 // even to the authenticated peer. No TUN, system routes or public relay.
-func easyTier(ctx context.Context, stream net.Conn, server bool, name, secret string) (net.Conn, error) {
+func easyTier(ctx context.Context, stream net.Conn, server bool, name, secret string, trace *setupTrace) (net.Conn, error) {
 	local := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 11010}
 	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 11011}
 	b := easyConfig(server, name, secret).SecureMode()
@@ -99,7 +99,7 @@ func easyTier(ctx context.Context, stream net.Conn, server bool, name, secret st
 		b.AddPeers("udp://" + remote.String())
 	}
 	factory := &directSockets{link: &datagrams{stream, local, remote}}
-	return startEasyTier(ctx, server, factory, b)
+	return startEasyTier(ctx, server, factory, b, trace)
 }
 
 // A relay session can open just one kind of socket. The address visible to
@@ -129,12 +129,12 @@ func dialAkkio(ctx context.Context) (net.Conn, error) {
 	return d.DialContext(ctx, "tcp", "lax.akkio.cc:33355")
 }
 
-func viaGateway(ctx context.Context, server bool, name, secret string, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+func viaGateway(ctx context.Context, server bool, name, secret string, dial func(context.Context) (net.Conn, error), trace *setupTrace) (net.Conn, error) {
 	// Standard shared gateways use the ordinary EasyTier handshake. The private
 	// network remains encrypted and the file stream still requires mutual TLS
 	// and a matching code before either side can send file data.
 	b := easyConfig(server, name, secret).AddPeers("tcp://" + gatewayAlias)
-	return startEasyTier(ctx, server, &gatewaySockets{dial: dial}, b)
+	return startEasyTier(ctx, server, &gatewaySockets{dial: dial}, b, trace)
 }
 
 func easyConfig(server bool, name, secret string) *et.InstanceConfigBuilder {
@@ -147,17 +147,21 @@ func easyConfig(server bool, name, secret string) *et.InstanceConfigBuilder {
 		P2P(et.P2PPolicy{Disable: true}).HolePunching(et.HolePunchingPolicy{}).Encryption(true)
 }
 
-func startInstance(ctx context.Context, factory platform.SocketFactory, b *et.InstanceConfigBuilder) (*et.Host, *et.Instance, error) {
+func startInstance(ctx context.Context, factory platform.SocketFactory, b *et.InstanceConfigBuilder, trace *setupTrace, role string) (*et.Host, *et.Instance, error) {
+	trace.enter(role + "-config")
 	cfg, err := b.Build()
 	if err != nil {
 		return nil, nil, err
 	}
+	trace.enter(role + "-engine")
 	host, err := et.New(ctx, et.Options{Platform: platform.Services{Sockets: factory}})
 	if err != nil {
 		return nil, nil, err
 	}
+	trace.enter(role + "-create")
 	instance, err := host.CreateInstance(ctx, cfg)
 	if err == nil {
+		trace.enter(role + "-start")
 		err = instance.Start(ctx)
 	}
 	if err != nil {
@@ -167,11 +171,12 @@ func startInstance(ctx context.Context, factory platform.SocketFactory, b *et.In
 	return host, instance, nil
 }
 
-func startEasyTier(ctx context.Context, server bool, factory platform.SocketFactory, b *et.InstanceConfigBuilder) (net.Conn, error) {
-	host, instance, err := startInstance(ctx, factory, b)
+func startEasyTier(ctx context.Context, server bool, factory platform.SocketFactory, b *et.InstanceConfigBuilder, trace *setupTrace) (net.Conn, error) {
+	host, instance, err := startInstance(ctx, factory, b, trace, "endpoint")
 	if err != nil {
 		return nil, err
 	}
+	trace.enter("virtual-tcp")
 	return connectInstance(ctx, host, instance, server)
 }
 

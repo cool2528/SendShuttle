@@ -10,12 +10,12 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/easytier/easytier/easytier-go/platform"
-	"github.com/pion/ice/v4"
 	"github.com/pion/stun/v4"
 )
 
@@ -43,40 +43,37 @@ func public4(ip netip.Addr) bool {
 	return true
 }
 
-func reflexive4(info *iceInfo) (netip.Addr, bool) {
-	if info != nil {
-		for _, line := range info.Candidates {
-			c, err := ice.UnmarshalCandidate(line)
-			if err != nil || c.Type() != ice.CandidateTypeServerReflexive || c.NetworkType() != ice.NetworkTypeUDP4 {
-				continue
-			}
-			ip, err := netip.ParseAddr(c.Address())
-			if err == nil && public4(ip) {
-				return ip, true
-			}
-		}
-	}
-	return netip.Addr{}, false
-}
-
 // Resolve only the host's own STUN list. Give the core numeric addresses and
 // enforce that exact list on every outgoing socket, including STUN discovery.
-func stunEndpoints(ctx context.Context, servers []string) []netip.AddrPort {
+func stunEndpoints(ctx context.Context, servers []string, lookup func(context.Context, string, string) ([]netip.Addr, error)) []netip.AddrPort {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	var result []netip.AddrPort
-	for _, s := range servers {
+	// A slow first resolver must not consume the entire budget for backups.
+	// Preserve the configured order after all the DNS requests have settled.
+	var wg sync.WaitGroup
+	choices := make([][]netip.AddrPort, len(servers))
+	for i, s := range servers {
 		u, err := stun.ParseURI("stun:" + s)
 		if err != nil {
 			continue
 		}
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", u.Host)
-		if err != nil {
-			continue
-		}
-		for _, ip := range ips {
-			target := netip.AddrPortFrom(ip.Unmap(), uint16(u.Port))
-			if public4(target.Addr()) && !slices.Contains(result, target) {
+		wg.Go(func() {
+			ips, err := lookup(ctx, "ip4", u.Host)
+			if err != nil {
+				return
+			}
+			for _, ip := range ips {
+				if ip = ip.Unmap(); public4(ip) {
+					choices[i] = append(choices[i], netip.AddrPortFrom(ip, uint16(u.Port)))
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var result []netip.AddrPort
+	for _, candidates := range choices {
+		for _, target := range candidates {
+			if !slices.Contains(result, target) {
 				result = append(result, target)
 				break
 			}
@@ -93,6 +90,7 @@ type punchSockets struct {
 	ports         [2]uint16
 	requests      atomic.Uint32
 	discoveryDone atomic.Bool
+	stats         punchCounters
 }
 
 const maxDiscoveryRequests = 96
@@ -109,9 +107,11 @@ func (s *punchSockets) BindUDP(ctx context.Context, o platform.UDPBindOptions) (
 	switch o.Purpose {
 	case platform.UDPBindDirect, platform.UDPBindPortBoundListener, platform.UDPBindHolePunchControl, platform.UDPBindHolePunchCandidate, platform.UDPBindSTUNProbe:
 	default:
+		s.stats.denied.Add(1)
 		return nil, os.ErrPermission
 	}
 	if o.OnlyV6 || o.Context.IPVersion == platform.IPVersionV6 || (o.LocalAddr != nil && o.LocalAddr.Port != 0) {
+		s.stats.denied.Add(1)
 		return nil, os.ErrPermission
 	}
 	o.LocalAddr = &net.UDPAddr{IP: net.IPv4zero}
@@ -130,15 +130,21 @@ func (s *punchSockets) BindUDP(ctx context.Context, o platform.UDPBindOptions) (
 	first := rand.IntN(count)
 	for i := range min(count, 16) {
 		o.LocalAddr.Port = low + (first+i)%count
+		s.stats.binds.Add(1)
 		conn, err := s.udp.BindUDP(ctx, o)
 		if errors.Is(err, busy) {
+			s.stats.busy.Add(1)
 			continue
 		}
 		if err != nil {
+			s.stats.bindFailures.Add(1)
+			s.stats.socketError(err)
 			return nil, err
 		}
 		return &punchPacket{PacketConn: conn, policy: s}, nil
 	}
+	s.stats.bindFailures.Add(1)
+	s.stats.socketError(busy)
 	return nil, busy
 }
 
@@ -150,22 +156,63 @@ type punchPacket struct {
 	probes atomic.Uint32
 }
 
-func (c *punchPacket) WriteTo(data []byte, addr net.Addr) (int, error) {
-	dst := addr.(*net.UDPAddr).AddrPort()
-	dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+func udpEndpoint(addr net.Addr) netip.AddrPort {
+	a := addr.(*net.UDPAddr).AddrPort()
+	return netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
+}
+
+// Count observations during discovery only. A packet from the expected
+// address is not proof of a verified peer or of a direct route.
+func (c *punchPacket) ReadFrom(data []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(data)
 	p := c.policy
-	if slices.Contains(p.stun, dst) {
+	if err == nil && !p.discoveryDone.Load() {
+		src := udpEndpoint(addr)
+		if slices.Contains(p.stun, src) && stun.IsMessage(data[:n]) {
+			p.stats.stunRx.observe(p.stats.start)
+		} else if src.Addr() == p.peer {
+			p.stats.peerRx.observe(p.stats.start)
+		}
+	}
+	return n, addr, err
+}
+
+func (c *punchPacket) WriteTo(data []byte, addr net.Addr) (int, error) {
+	dst := udpEndpoint(addr)
+	p := c.policy
+	probe := slices.Contains(p.stun, dst)
+	if probe {
 		if !stun.IsMessage(data) {
 			return 0, os.ErrPermission
 		}
 		// Drop redundant discovery datagrams locally. An error here would be
 		// latched by the SDK's reactor, disabling all subsequent peer writes
 		// on this socket. Real I/O errors and policy violations still fail.
-		if p.discoveryDone.Load() || c.probes.Add(1) > uint32(6*len(p.stun)) || p.requests.Add(1) > maxDiscoveryRequests {
+		if p.discoveryDone.Load() {
 			return len(data), nil
 		}
-	} else if dst.Addr() != p.peer || dst.Port() < 1024 {
+		if c.probes.Add(1) > uint32(6*len(p.stun)) || p.requests.Add(1) > maxDiscoveryRequests {
+			p.stats.stunLimited.Add(1)
+			return len(data), nil
+		}
+	} else if dst.Addr() != p.peer {
+		p.stats.blockedIP.Add(1)
+		return 0, os.ErrPermission
+	} else if dst.Port() < 1024 {
+		p.stats.blockedPort.Add(1)
 		return 0, os.ErrPermission
 	}
-	return c.PacketConn.WriteTo(data, addr)
+	n, err := c.PacketConn.WriteTo(data, addr)
+	if !p.discoveryDone.Load() {
+		switch {
+		case err != nil || n != len(data):
+			p.stats.writeErrors.Add(1)
+			p.stats.socketError(err)
+		case probe:
+			p.stats.stunTx.observe(p.stats.start)
+		default:
+			p.stats.peerTx.observe(p.stats.start)
+		}
+	}
+	return n, err
 }

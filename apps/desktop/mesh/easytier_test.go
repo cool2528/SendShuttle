@@ -47,7 +47,7 @@ func TestRestrictedEasyTier(t *testing.T) {
 				results <- attempt{nil, err}
 				return
 			}
-			conn, err := easyTier(ctx, c, server, "ss-test", "test-only-secret")
+			conn, err := easyTier(ctx, c, server, "ss-test", "test-only-secret", nil)
 			results <- attempt{conn, err}
 		}()
 	}
@@ -134,7 +134,7 @@ func TestOnlyAuthorizedGateway(t *testing.T) {
 	results := make(chan result, 2)
 	for _, server := range []bool{false, true} {
 		go func() {
-			c, err := viaGateway(ctx, server, "ss-test", "private-pair", dial)
+			c, err := viaGateway(ctx, server, "ss-test", "private-pair", dial, nil)
 			results <- result{c, err}
 		}()
 	}
