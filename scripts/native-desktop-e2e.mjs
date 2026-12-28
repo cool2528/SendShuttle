@@ -10,6 +10,7 @@ import { link, mkdtemp, mkdir, readdir, rm, writeFile, open } from 'node:fs/prom
 import { tmpdir, networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { root, testBrowser, launchBrowser, startRoom } from './native-room.mjs';
 import { checkRoomProtocol } from './room-protocol.mjs';
 
@@ -739,6 +740,43 @@ async function checkEncryptedRoom() {
   console.log('✓ 双端没有可用 UDP 通道，确认加密转发后文件校验通过，暂停中取消同步送达');
 }
 
+async function checkMeshDelivery(page, role) {
+  const name = '双协议.bin';
+  if (!large) return fileCard(page, name, 'done', 100000);
+  // 两端都用解释器的 Mac 可能需要超过 100 秒才能传完 96 MiB。
+  // 只有进度实际增加才续期，卡住、失败和总耗时分别判定。
+  const card = page.locator('.filecard').filter({ hasText: name });
+  const start = performance.now();
+  let lastProgress = start;
+  let high = 0;
+  let nextLog = 20;
+  for (;;) {
+    const { done, failed, percent } = await card.evaluate(el => ({
+      done: el.classList.contains('done'),
+      failed: el.classList.contains('failed'),
+      percent: Number(el.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')),
+    }));
+    const now = performance.now();
+    const seconds = Math.floor((now - start) / 1000);
+    assert.ok(!failed, `${role}传输失败，上次进度 ${high}%`);
+    if (done) {
+      console.log(`${role}传输完成，耗时 ${seconds} 秒`);
+      return fileCard(page, name);
+    }
+    if (percent > high) {
+      high = percent;
+      lastProgress = now;
+    }
+    assert.ok(now - lastProgress < 100000, `${role}传输停在 ${high}% 已达 100 秒`);
+    assert.ok(seconds < 300, `${role}传输超过 5 分钟，进度 ${high}%`);
+    if (seconds >= nextLog) {
+      console.log(`${role}传输 ${high}%，已过 ${seconds} 秒`);
+      nextLog += 20;
+    }
+    await delay(1000);
+  }
+}
+
 async function checkMesh() {
   const options = { room: 'MESH23', meshAvailable: true, nativeMesh: 'auto' };
   const a = await join(browser, url, 'aaengine01', sources, { ...options, nativeMesh: 'easytier' });
@@ -759,7 +797,11 @@ async function checkMesh() {
     await fileCard(b.page,'双协议.bin','active');
     await pauseResume(a.page,[b.page,c.page],'双协议.bin');
   }
-  await Promise.all([a.page,b.page,c.page].map(p=>fileCard(p,'双协议.bin','done',100000)));
+  await Promise.all([
+    checkMeshDelivery(a.page, '发送端'),
+    checkMeshDelivery(b.page, 'EasyTier 接收端'),
+    checkMeshDelivery(c.page, 'WebRTC 接收端'),
+  ]);
   const [first] = await a.page.evaluate(() => window.announced);
   assert.equal(first.mode,'p2p');
   assert.deepEqual(a.host.sent.map(e=>e.engine).sort(),['easytier','rtc']);
