@@ -36,10 +36,12 @@ type LinkSignal = {
 export type NativeSignal = LinkSignal | ({ kind: 'native-file'; v: 2; op: 'routes'; quic?: boolean } & Partial<MeshSupport>);
 export type TrustedDevice = { name: string; fingerprint: string };
 export type PairRequest = { peer: string; session: string; sas: string; fingerprint?: string; trustedName?: string; engine?: Paired };
+type DiagnosticFields = Record<string, string | number | boolean | undefined>;
 type NativeEvent = { session: string } & (
   | IceStats
   | { kind: 'assisting' }
-  | { kind: 'quic-stats'; rttMs: number; bytesSent: number; bytesReceived: number }
+  | { kind: 'mesh-diagnostic'; fields: DiagnosticFields & { stage: string } }
+  | { kind: 'quic-stats'; rttMs: number; bytesSent: number; bytesReceived: number; ice?: DiagnosticFields }
   | { kind: 'prepared'; id: string; reused: boolean }
   | { kind: 'window'; id: string; bytes: number }
   | { kind: 'pause'; id: string; paused: boolean }
@@ -104,12 +106,21 @@ class Link {
   started = false;
   assist = false;
   assisting = false;
+  meshStage?: string;
+  pairAt?: number;
   authenticating = false;
   confirmed = false;
   open = false;
   current?: Task;
 
   constructor(readonly peer: string, readonly engine: Engine, public session: string) {}
+
+  // A short correlation suffix is enough for matching the two local exports.
+  // Do not log a complete routing identifier, key, safety code or SDP.
+  get trace() {
+    return { peer: this.peer, engine: this.engine, attempt: this.session.slice(-8),
+      elapsedMs: Math.round(performance.now() - this.since) };
+  }
 
   get path() {
     return { engine: this.engine, route: routeKind(this.turn ? 'native-turn' : this.engine), assisted: this.assisting || undefined };
@@ -303,6 +314,7 @@ export class NativeTransport {
       link.tunnelPrefix = new TextEncoder().encode(tag + link.session);
     }
     const offer = link.turn ? link.turn.sender : this.self < link.peer;
+    if (link.engine !== 'rtc') diagnostic('native.start', { ...link.trace, offer, assist: link.assist });
     if (link.engine === 'rtc' && !link.turn) {
       if (offer) link.generation = link.session;
       link.ports = rtcPorts(candidate => this.rtcOut(link, { kind: 'ice', candidate }),
@@ -341,9 +353,13 @@ export class NativeTransport {
     if (!link) return;
     const { peer, engine } = link;
     switch (event.kind) {
+      case 'mesh-diagnostic':
+        diagnostic('native.mesh', { ...event.fields, ...link.trace, lastStage: link.meshStage });
+        if (event.fields.stage !== 'failed' && event.fields.stage !== 'ipc-stop') link.meshStage = event.fields.stage;
+        break;
       case 'assisting':
         link.assisting = true;
-        diagnostic('native.punch', { peer, engine, elapsedMs: Math.round(performance.now() - link.since) });
+        diagnostic('native.punch', link.trace);
         break;
       case 'signal': {
         if (event.data.kind === 'tunnel') {
@@ -370,6 +386,7 @@ export class NativeTransport {
         diagnostic('transfer.manifest', { peer, transfer: event.id, reused: event.reused });
         break;
       case 'quic-stats':
+        if (!link.open && event.ice) diagnostic('native.quic-ice', { ...event.ice, ...link.trace });
         if (link.open) this.hooks.onLinkDetail?.(peer, {
           engine: 'native-quic', protocol: 'QUIC / UDP', pairType: 'direct',
           rttMs: event.rttMs > 0 ? Math.round(event.rttMs * 10) / 10 : undefined,
@@ -395,6 +412,8 @@ export class NativeTransport {
       case 'pair': {
         link.authenticating = true;
         link.confirmed = !!event.trustedName;
+        link.pairAt = performance.now();
+        diagnostic('native.pair', { ...link.trace, trusted: link.confirmed });
         window.clearTimeout(link.timer);
         link.timer = window.setTimeout(() => this.close(link, 'timeout', true), 125_000);
         const show = () => this.hooks.onPair({ peer, session: link.session, sas: event.sas, engine: engine === 'rtc' ? undefined : engine,
@@ -418,7 +437,8 @@ export class NativeTransport {
           this.hooks.onTurnState?.(link.turn.session, peer, true);
           link.timer = window.setTimeout(() => this.close(link, 'turn-idle'), 45_000);
         } else this.detail(link);
-        diagnostic('native.open', { peer, ...link.path, elapsedMs: event.elapsedMs });
+        diagnostic('native.open', { ...link.trace, ...link.path, elapsedMs: event.elapsedMs,
+          pairToOpenMs: link.pairAt === undefined ? undefined : Math.round(performance.now() - link.pairAt) });
         break;
       case 'error':
         this.close(link, event.reason, true);
@@ -610,7 +630,7 @@ export class NativeTransport {
       }
       this.start(link);
     } else if (link && link.session === session) {
-      if (op === 'reject' || op === 'close') return this.close(link, op === 'reject' ? 'rejected' : 'closed');
+      if (op === 'reject' || op === 'close') return this.close(link, op === 'reject' ? 'rejected' : 'closed', false, 'peer');
       if (op === 'pending') {
         const { fileId, state } = signal;
         if (!fileId || !/^[a-z0-9]{12}$/.test(fileId) || !state || link.incoming.has(fileId)
@@ -640,6 +660,8 @@ export class NativeTransport {
   confirm(session: string, accept: boolean, remember?: string): void {
     const link = this.sessions.get(session);
     if (!link || link.engine === 'rtc' || !link.authenticating) return;
+    diagnostic('native.confirm', { ...link.trace, accept,
+      waitMs: link.pairAt === undefined ? undefined : Math.round(performance.now() - link.pairAt) });
     if (!accept) return this.close(link, 'rejected', true);
     link.confirmed = true;
     this.hooks.onPair({ peer: link.peer, session, sas: '' });
@@ -794,7 +816,7 @@ export class NativeTransport {
     }
   }
 
-  private close(link: Link, reason: string, notify = false): void {
+  private close(link: Link, reason: string, notify = false, source: 'local' | 'peer' = 'local'): void {
     if (this.sessions.get(link.session) !== link) return;
     this.sessions.delete(link.session);
     const { peer, engine } = link;
@@ -827,7 +849,7 @@ export class NativeTransport {
       if (other?.open) this.detail(other);
       else this.hooks.onLinkState(peer, 'closed');
     }
-    diagnostic('native.close', { peer, ...link.path, reason, elapsedMs: Math.round(performance.now() - link.since) });
+    diagnostic('native.close', { ...link.trace, ...link.path, reason, source, lastStage: link.meshStage });
   }
 
   destroy(peer: string): void {

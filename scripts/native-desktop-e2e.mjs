@@ -668,6 +668,13 @@ async function checkAkkio() {
   console.log('✓ 双方主动启用 Akkio，禁用直连后公共节点转发测试文件，双方核对安全码且文件校验通过');
 }
 
+function setupLog(log) {
+  const events = log.filter(d => ['native.mesh', 'native.quic-ice', 'native.pair', 'native.confirm'].includes(d.name));
+  assert.ok(events.length && events.every(d => /^[a-z0-9]{8}$/.test(d.attempt) && d.elapsedMs >= 0));
+  assert.doesNotMatch(JSON.stringify(events), /127\.0\.0\.1|::1|ice-pwd|candidate:|"(?:password|key|sas|certificate|fingerprint|sdp|payload|trustedName)":/i);
+  return events;
+}
+
 // The two clients have no common UDP address family. Neither the local
 // server nor the Worker preview knows anything about the TLS stream.
 async function checkEncryptedRoom() {
@@ -699,11 +706,23 @@ async function checkEncryptedRoom() {
     assert.ok(!await p.evaluate(() => window.leakedMesh));
   }
   await verifyNative(receiver.host, sources[1], sender.host.sent[0].id, 'room');
+  const failures = [];
   for (const page of both) {
     const log = await page.evaluate(() => window.nativeDiagnostics);
     assert.ok(log.some(d => d.name === 'transfer.complete' && d.engine === 'room' && d.route === 'relay'));
     assert.ok(!log.some(d => d.name === 'native.punch' || d.assisted));
+    const setup = setupLog(log);
+    assert.ok(setup.some(d => d.name === 'native.quic-ice' && d.pairs >= 0 && d.probes === 0 && d.requests === 0 && d.responses === 0));
+    assert.ok(setup.some(d => d.engine === 'room' && d.stage === 'ready' && d.previous === 'confirm'));
+    const close = log.find(d => d.name === 'native.close' && d.engine === 'easytier');
+    assert.ok(close && ['peer', 'local'].includes(close.source));
+    failures.push(...setup.filter(d => d.engine === 'easytier' && d.stage === 'failed'));
   }
+  // The peer can receive the close before its own local setup completes.
+  // Pion may filter IPv6 loopback before exchanging the complete lists.
+  assert.ok(failures.some(d => (d.failure === 'no-local-candidate' && d.previous === 'ice-gather')
+    || (d.failure === 'no-common-family' && d.previous === 'ice-result')),
+    JSON.stringify(failures.map(d => [d.previous, d.failure])));
   assert.ok(await sender.page.evaluate(() => window.nativeDiagnostics.some(d =>
     d.name === 'transfer.route' && d.requestedMode === 'p2p' && d.engine === 'room' && d.route === 'relay')));
   sender.host.pauseOnSend = true;
@@ -742,6 +761,19 @@ async function checkMesh() {
   assert.deepEqual(a.host.sent.map(e=>e.engine).sort(),['easytier','rtc']);
   await verifyNative(b.host,sources[1],first.id,'easytier');
   await verifyBrowser(c.page,sources[1]);
+  const attempts = [];
+  for (const page of [a.page, b.page]) {
+    const log = await page.evaluate(() => window.nativeDiagnostics);
+    const opened = log.find(d => d.name === 'native.open' && d.engine === 'easytier');
+    assert.ok(opened?.pairToOpenMs >= 0);
+    attempts.push(opened.attempt);
+    const setup = setupLog(log).filter(d => d.attempt === opened.attempt);
+    for (const stage of ['ice-local', 'ice-result', 'endpoint-engine', 'virtual-tcp', 'tls', 'confirm', 'ready']) {
+      assert.ok(setup.some(d => d.stage === stage && d.helperMs >= 0), stage);
+    }
+    assert.ok(setup.some(d => d.name === 'native.confirm' && d.waitMs >= 0 && d.accept));
+  }
+  assert.equal(attempts[0], attempts[1]);
   console.log('✓ 同一个文件分别经 EasyTier 与浏览器 WebRTC 传递，两端内容校验一致');
   a.host.pauseOnSend = true;
   await choose(a.page);
