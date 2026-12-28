@@ -199,7 +199,7 @@ impl Meta {
                 .id
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            && self.size <= (1u64 << 53) - 1
+            && self.size < (1u64 << 53)
             && self.name.len() <= 1024
             && self.mime.len() <= 256
     }
